@@ -1,0 +1,336 @@
+const API_URL = 'https://graphql.anilist.co';
+const STORAGE_KEY = 'anilog-watched-v2';
+const GENRES = ['Action','Adventure','Comedy','Drama','Ecchi','Fantasy','Hentai','Horror','Mahou Shoujo','Mecha','Music','Mystery','Psychological','Romance','Sci-Fi','Slice of Life','Sports','Supernatural','Thriller'];
+const QUERY = `query ($page:Int, $perPage:Int, $search:String, $genre_in:[String], $format_in:[MediaFormat], $seasonYear:Int, $status:MediaStatus, $sort:[MediaSort], $isAdult:Boolean) {
+  Page(page:$page, perPage:$perPage) {
+    pageInfo { hasNextPage currentPage }
+    media(type:ANIME, search:$search, genre_in:$genre_in, format_in:$format_in, seasonYear:$seasonYear, status:$status, sort:$sort, isAdult:$isAdult) {
+      id title { romaji english native userPreferred } coverImage { large } genres format episodes status seasonYear averageScore isAdult siteUrl
+    }
+  }
+}`;
+
+const $ = (selector) => document.querySelector(selector);
+const ui = {
+  searchForm: $('#search-form'), search: $('#search-input'), genre: $('#genre-filter'), format: $('#format-filter'), year: $('#year-filter'), status: $('#status-filter'), sort: $('#sort-filter'), adult: $('#adult-filter'),
+  grid: $('#anime-grid'), line: $('#status-line'), count: $('#result-count'), title: $('#results-title'), kicker: $('#results-kicker'), empty: $('#empty-state'), emptyTitle: $('#empty-title'), emptyCopy: $('#empty-copy'), loadMore: $('#load-more'), toast: $('#toast')
+};
+let watched = [];
+let results = [];
+let page = 1;
+let hasNextPage = false;
+let busy = false;
+let currentView = 'browse';
+let requestNumber = 0;
+let activeController = null;
+let toastTimer;
+
+function normalizeTitle(value) {
+  return String(value || '').toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
+}
+function titlesFor(anime) {
+  if (anime.titles) return [...new Set([anime.title, anime.titles.english, anime.titles.romaji, anime.titles.userPreferred, anime.titles.native].filter(Boolean))];
+  return [anime.title].filter(Boolean);
+}
+function matchingWatched(anime) {
+  const aliases = titlesFor(anime).map(normalizeTitle).filter(Boolean);
+  return watched.find((entry) => (entry.aliases || [entry.title]).some((title) => aliases.includes(normalizeTitle(title)))) || null;
+}
+function saveWatched() {
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(watched));
+  updateCount();
+}
+function updateCount() {
+  $('#watched-count').textContent = watched.length.toLocaleString();
+  $('#nav-count').textContent = watched.length.toLocaleString();
+}
+function notify(message) {
+  ui.toast.textContent = message;
+  ui.toast.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => ui.toast.classList.remove('show'), 2600);
+}
+function titleOf(anime) {
+  return anime.titles?.english || anime.titles?.romaji || anime.title || 'Untitled anime';
+}
+function esc(text) {
+  return String(text ?? '').replace(/[&<>"']/g, (char) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
+}
+function fillFilters() {
+  GENRES.forEach((genre) => ui.genre.add(new Option(genre, genre)));
+  const year = new Date().getFullYear();
+  for (let value = year; value >= 1960; value--) ui.year.add(new Option(value, value));
+}
+function setView(view) {
+  currentView = view;
+  document.querySelectorAll('[data-view]').forEach((button) => {
+    const active = button.dataset.view === view;
+    button.classList.toggle('active', active);
+    if (button.getAttribute('role') === 'tab') button.setAttribute('aria-selected', String(active));
+  });
+  if (view === 'shelf') {
+    ui.kicker.textContent = 'YOUR WATCHED ANIME';
+    ui.title.innerHTML = `My list <span class="results-count">${watched.length.toLocaleString()} titles</span>`;
+    ui.line.textContent = '';
+    ui.count.textContent = '';
+    ui.loadMore.hidden = true;
+    renderShelf();
+  } else {
+    ui.kicker.textContent = 'FIND YOUR NEXT WATCH';
+    updateResultsHeading();
+    renderResults();
+    if (!results.length) searchAnime(1);
+  }
+}
+function updateResultsHeading() {
+  const query = ui.search.value.trim();
+  ui.title.innerHTML = `${esc(query ? `Results for “${query}”` : 'Popular right now')} <span class="results-count">${results.length ? `${results.length} shown` : ''}</span>`;
+}
+function makeVariables(nextPage) {
+  const selectedGenre = ui.genre.value;
+  const adult = ui.adult.checked || selectedGenre === 'Hentai';
+  if (selectedGenre === 'Hentai' && !ui.adult.checked) ui.adult.checked = true;
+  return {
+    page: nextPage, perPage: 50, search: ui.search.value.trim() || undefined,
+    genre_in: selectedGenre && selectedGenre !== 'Hentai' ? [selectedGenre] : undefined,
+    format_in: ui.format.value ? [ui.format.value] : undefined,
+    seasonYear: ui.year.value ? Number(ui.year.value) : undefined,
+    status: ui.status.value || undefined,
+    sort: [ui.sort.value || 'POPULARITY_DESC'], isAdult: adult
+  };
+}
+async function searchAnime(nextPage = 1) {
+  if (busy && nextPage !== 1) return;
+  const thisRequest = ++requestNumber;
+  activeController?.abort();
+  busy = true;
+  ui.line.classList.remove('error');
+  ui.line.innerHTML = '<span class="mini-spinner"></span> Loading 100 anime from AniList...';
+  ui.empty.hidden = true;
+  if (nextPage === 1) {
+    results = [];
+    page = 1;
+    hasNextPage = false;
+    ui.grid.innerHTML = '';
+    updateResultsHeading();
+  }
+  ui.loadMore.hidden = true;
+  const controller = new AbortController();
+  activeController = controller;
+  const timeout = setTimeout(() => controller.abort(), 10000);
+  try {
+    const pagesToLoad = nextPage === 1 ? [1, 2] : [nextPage, nextPage + 1];
+    const pagePayloads = await Promise.all(pagesToLoad.map(async (targetPage) => {
+      const response = await fetch(API_URL, {
+        method: 'POST', headers: {'Content-Type':'application/json','Accept':'application/json'},
+        body: JSON.stringify({ query: QUERY, variables: makeVariables(targetPage) }), signal: controller.signal
+      });
+      if (!response.ok) throw new Error(response.status === 429 ? 'AniList is getting a lot of requests. Try again in a moment.' : `AniList returned an error (${response.status}).`);
+      const payload = await response.json();
+      if (payload.errors?.length) throw new Error(payload.errors[0].message || 'AniList could not complete that search.');
+      return payload;
+    }));
+    if (thisRequest !== requestNumber) return;
+    const pageData = pagePayloads.map((payload) => payload.data.Page);
+    const loadedAnime = pageData.flatMap((data) => data.media);
+    results = nextPage === 1 ? loadedAnime : results.concat(loadedAnime);
+    page = pageData[pageData.length - 1].pageInfo.currentPage;
+    hasNextPage = pageData[pageData.length - 1].pageInfo.hasNextPage;
+    if (currentView === 'browse') {
+      ui.line.textContent = results.length ? '' : 'No anime matched those filters.';
+      updateResultsHeading();
+      renderResults();
+      ui.loadMore.hidden = !hasNextPage;
+    }
+  } catch (error) {
+    if (thisRequest !== requestNumber) return;
+    if (currentView === 'browse') {
+      const timedOut = error.name === 'AbortError';
+      const offline = error.message.includes('Failed to fetch') || timedOut;
+      ui.line.textContent = offline ? `${timedOut ? 'AniList took too long.' : 'AniList is offline.'} Showing your saved titles below.` : error.message;
+      ui.line.classList.add('error');
+      if (!results.length) renderOfflineFallback();
+    }
+  } finally {
+    clearTimeout(timeout);
+    if (thisRequest === requestNumber) {
+      activeController = null;
+      busy = false;
+    }
+  }
+}
+function renderOfflineFallback() {
+  const term = normalizeTitle(ui.search.value);
+  const localItems = watched.filter((entry) => !term || normalizeTitle(entry.title).includes(term)).slice(0, 20);
+  ui.grid.innerHTML = localItems.map((entry) => {
+    const first = esc(entry.title.trim().charAt(0).toUpperCase() || 'A');
+    return `<article class="anime-card local-card"><div class="poster-wrap"><span class="poster-placeholder">${first}</span><span class="poster-shade"></span><span class="score-tag">ON YOUR LIST</span><span class="format-tag">SAVED</span></div><div class="card-body"><h3 class="card-title" title="${esc(entry.title)}">${esc(entry.title)}</h3><div class="card-meta">Saved on this device</div><div class="card-genres"><span class="genre-tag">Offline list</span></div><div class="card-actions"><span class="watched-button is-watched">✓ Watched</span><span class="details-link">AniList unavailable</span></div></div></article>`;
+  }).join('');
+  ui.empty.hidden = localItems.length > 0;
+  if (!localItems.length) {
+    ui.emptyTitle.textContent = term ? 'No saved title matches.' : 'No saved titles yet.';
+    ui.emptyCopy.textContent = term ? 'Try another title or reconnect to search the full AniList catalog.' : 'Reconnect to AniList to find and track anime.';
+  }
+  ui.loadMore.hidden = true;
+}
+function renderResults() {
+  ui.grid.innerHTML = results.map((anime) => {
+    const displayTitle = titleOf(anime);
+    const watchedEntry = matchingWatched(anime);
+    const image = anime.coverImage?.large;
+    const meta = [anime.seasonYear, anime.format?.replaceAll('_',' '), anime.episodes ? `${anime.episodes} eps` : null].filter(Boolean).join(' · ');
+    const genres = (anime.genres || []).slice(0, 2).map((genre) => `<span class="genre-tag">${esc(genre)}</span>`).join('');
+    const first = esc(displayTitle.trim().charAt(0).toUpperCase() || 'A');
+    return `<article class="anime-card">
+      <div class="poster-wrap">${image ? `<img class="poster" src="${esc(image)}" alt="Cover art for ${esc(displayTitle)}" loading="lazy" onload="this.nextElementSibling.style.display='none'" onerror="this.style.display='none'">` : ''}<span class="poster-placeholder">${first}</span><span class="poster-shade"></span>${anime.averageScore ? `<span class="score-tag">★ ${Math.round(anime.averageScore)}%</span>` : ''}${anime.isAdult ? '<span class="adult-tag">18+</span>' : ''}<span class="format-tag">${esc((anime.format || 'ANIME').replaceAll('_',' '))}</span></div>
+      <div class="card-body"><h3 class="card-title" title="${esc(displayTitle)}">${esc(displayTitle)}</h3><div class="card-meta">${esc(meta || 'AniList anime')}</div><div class="card-genres">${genres || '<span class="genre-tag">Anime</span>'}</div>
+      <div class="card-actions"><button class="watched-button ${watchedEntry ? 'is-watched' : ''}" data-anime-id="${anime.id}" type="button">${watchedEntry ? '✓ Watched' : '+ Mark watched'}</button><a class="details-link" href="${esc(anime.siteUrl || `https://anilist.co/anime/${anime.id}`)}" target="_blank" rel="noreferrer">AniList ↗</a></div></div></article>`;
+  }).join('');
+  ui.empty.hidden = results.length > 0;
+  if (!results.length && !ui.line.classList.contains('error')) {
+    ui.emptyTitle.textContent = 'No anime found.';
+    ui.emptyCopy.textContent = 'Try a different title or loosen up the filters.';
+  }
+  ui.grid.querySelectorAll('.watched-button').forEach((button) => button.addEventListener('click', () => toggleWatched(Number(button.dataset.animeId))));
+}
+function renderShelf() {
+  const term = normalizeTitle(ui.search.value);
+  const filtered = watched.filter((entry) => !term || normalizeTitle(entry.title).includes(term) || (entry.aliases || []).some((title) => normalizeTitle(title).includes(term)));
+  ui.title.innerHTML = `My list <span class="results-count">${filtered.length.toLocaleString()} of ${watched.length.toLocaleString()} titles</span>`;
+  ui.grid.innerHTML = filtered.map((entry, index) => {
+    const image = entry.coverImage;
+    const watchedAlready = true;
+    const subtitle = [entry.year, entry.format?.replaceAll('_',' '), entry.episodes ? `${entry.episodes} eps` : null].filter(Boolean).join(' · ') || 'Imported from your watch list';
+    const tags = (entry.genres || []).slice(0,2).map((genre) => `<span class="genre-tag">${esc(genre)}</span>`).join('');
+    const placeholder = esc(entry.title.trim().charAt(0).toUpperCase() || 'A');
+    return `<article class="anime-card"><div class="poster-wrap">${image ? `<img class="poster" src="${esc(image)}" alt="Cover art for ${esc(entry.title)}" loading="lazy" onload="this.nextElementSibling.style.display='none'" onerror="this.style.display='none'">` : ''}<span class="poster-placeholder">${placeholder}</span><span class="poster-shade"></span>${entry.score ? `<span class="score-tag">★ ${esc(entry.score)}%</span>` : ''}<span class="format-tag">${esc((entry.format || 'WATCHED').replaceAll('_',' '))}</span></div><div class="card-body"><h3 class="card-title" title="${esc(entry.title)}">${esc(entry.title)}</h3><div class="card-meta">${esc(subtitle)}</div><div class="card-genres">${tags || '<span class="genre-tag">On your list</span>'}</div><div class="card-actions"><button class="watched-button ${watchedAlready ? 'is-watched' : ''}" data-entry-index="${index}" type="button">✓ Watched</button>${entry.id ? `<a class="details-link" href="https://anilist.co/anime/${entry.id}" target="_blank" rel="noreferrer">AniList ↗</a>` : '<span class="details-link">Logged</span>'}</div></div></article>`;
+  }).join('');
+  ui.empty.hidden = filtered.length > 0;
+  ui.emptyTitle.textContent = 'Your shelf is empty.';
+  ui.emptyCopy.textContent = 'Search for anime and tap “Mark watched” to start your list.';
+  ui.line.textContent = '';
+  ui.grid.querySelectorAll('.watched-button').forEach((button) => button.addEventListener('click', () => {
+    const index = Number(button.dataset.entryIndex);
+    const actualIndex = watched.indexOf(filtered[index]);
+    if (actualIndex !== -1) watched.splice(actualIndex, 1);
+    saveWatched();
+    renderShelf();
+    notify('Removed from your list');
+  }));
+}
+function toggleWatched(id) {
+  const anime = results.find((item) => item.id === id);
+  if (!anime) return;
+  const existing = matchingWatched(anime);
+  if (existing) {
+    watched = watched.filter((item) => item !== existing);
+    notify('Removed from your list');
+  } else {
+    watched.push({
+      key: `anilist-${anime.id}`, id: anime.id, title: titleOf(anime), aliases: titlesFor(anime),
+      coverImage: anime.coverImage?.large || '', year: anime.seasonYear || null,
+      format: anime.format || '', episodes: anime.episodes || null,
+      genres: anime.genres || [], score: anime.averageScore || null
+    });
+    notify('Added to your list');
+  }
+  saveWatched();
+  renderResults();
+}
+function extractEntries(data) {
+  if (Array.isArray(data)) return data;
+  if (Array.isArray(data?.watched)) return data.watched;
+  if (Array.isArray(data?.anime)) return data.anime;
+  if (Array.isArray(data?.entries)) return data.entries;
+  const lists = data?.data?.MediaListCollection?.lists || data?.MediaListCollection?.lists || [];
+  if (lists.length) return lists.flatMap((list) => list.entries || []);
+  if (Array.isArray(data?.data)) return data.data;
+  return [];
+}
+function titleFromImported(entry) {
+  const source = entry?.media || entry;
+  const candidate = source?.title;
+  if (typeof candidate === 'string') return candidate;
+  return candidate?.english || candidate?.userPreferred || candidate?.romaji || candidate?.native || source?.name || source?.anime_title || source?.series_title || '';
+}
+function initializeList() {
+  try {
+    const saved = localStorage.getItem(STORAGE_KEY);
+    watched = saved ? JSON.parse(saved) : [];
+    if (!Array.isArray(watched)) watched = [];
+  } catch {
+    watched = [];
+  }
+  updateCount();
+  if (currentView === 'shelf') renderShelf();
+  else if (results.length) renderResults();
+}
+function exportList() {
+  const data = {
+    source: 'AniLog', exported_at: new Date().toISOString(), total_watched: watched.length,
+    watched: watched.map((entry) => ({
+      id: entry.id || null, title: entry.title, aliases: entry.aliases || [entry.title],
+      year: entry.year || null, format: entry.format || null, episodes: entry.episodes || null,
+      genres: entry.genres || [], score: entry.score || null
+    }))
+  };
+  const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], {type:'application/json'}));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `anilog-watched-${new Date().toISOString().slice(0,10)}.json`;
+  document.body.append(link); link.click(); link.remove(); URL.revokeObjectURL(url);
+  notify(`Exported ${watched.length} anime`);
+}
+async function importList(file) {
+  try {
+    const data = JSON.parse(await file.text());
+    const entries = extractEntries(data);
+    if (!entries.length) throw new Error('Could not find anime titles in that JSON file.');
+    let added = 0;
+    for (const entry of entries) {
+      const media = entry?.media || entry;
+      const title = titleFromImported(entry);
+      if (!title || watched.some((item) => normalizeTitle(item.title) === normalizeTitle(title))) continue;
+      const titles = typeof media.title === 'object' && media.title ? Object.values(media.title).filter((v) => typeof v === 'string' && v) : [title];
+      const cover = media.coverImage;
+      watched.push({
+        key: media.id ? `anilist-${media.id}` : `imported-${normalizeTitle(title)}`,
+        id: media.id || null, title, aliases: [...new Set([title, ...titles])],
+        coverImage: typeof cover === 'string' ? cover : (cover?.large || ''),
+        year: media.year || media.seasonYear || null, format: media.format || '',
+        episodes: media.episodes || null, genres: media.genres || [], score: media.score || media.averageScore || null
+      });
+      added++;
+    }
+    saveWatched();
+    if (currentView === 'shelf') renderShelf();
+    notify(added ? `Added ${added} anime to your list` : 'Those titles are already on your list');
+  } catch (error) {
+    notify(error.message || 'That file could not be imported');
+  }
+}
+
+fillFilters();
+ui.searchForm.addEventListener('submit', (event) => {
+  event.preventDefault();
+  if (currentView === 'shelf') renderShelf(); else searchAnime(1);
+});
+[ui.genre,ui.format,ui.year,ui.status,ui.sort,ui.adult].forEach((control) => control.addEventListener('change', () => {
+  if (control === ui.genre && control.value === 'Hentai') ui.adult.checked = true;
+  if (currentView === 'browse') searchAnime(1);
+}));
+$('#clear-filters').addEventListener('click', () => {
+  ui.genre.value = ''; ui.format.value = ''; ui.year.value = ''; ui.status.value = ''; ui.sort.value = 'POPULARITY_DESC'; ui.adult.checked = false; ui.search.value = '';
+  if (currentView === 'browse') searchAnime(1); else renderShelf();
+});
+$('#load-more').addEventListener('click', () => { if (!busy && hasNextPage) searchAnime(page + 1); });
+document.querySelectorAll('[data-view]').forEach((button) => button.addEventListener('click', () => setView(button.dataset.view)));
+$('#export-button').addEventListener('click', exportList);
+$('#import-button').addEventListener('click', () => $('#import-file').click());
+$('#import-file').addEventListener('change', (event) => {
+  const file = event.target.files?.[0];
+  if (file) importList(file);
+  event.target.value = '';
+});
+initializeList();
+searchAnime(1);
