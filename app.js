@@ -10,6 +10,11 @@ const QUERY = `query ($page:Int, $perPage:Int, $search:String, $genre_in:[String
   }
 }`;
 
+const BANNER_QUERY = `query ($page:Int, $perPage:Int, $sort:[MediaSort]) {
+  Page(page:$page, perPage:$perPage) {
+    media(type:ANIME, sort:$sort, isAdult:false) { id bannerImage title { romaji english } }
+  }
+}`;
 const $ = (selector) => document.querySelector(selector);
 const ui = {
   searchForm: $('#search-form'), search: $('#search-input'), genre: $('#genre-filter'), format: $('#format-filter'), year: $('#year-filter'), status: $('#status-filter'), sort: $('#sort-filter'), adult: $('#adult-filter'),
@@ -25,12 +30,24 @@ let requestNumber = 0;
 let activeController = null;
 let toastTimer;
 
+function titleString(value) {
+  if (typeof value === 'string') return value;
+  if (value && typeof value === 'object') return value.english || value.userPreferred || value.romaji || value.native || '';
+  return '';
+}
 function normalizeTitle(value) {
-  return String(value || '').toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
+  return titleString(value).toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
 }
 function titlesFor(anime) {
-  if (anime.titles) return [...new Set([anime.title, anime.titles.english, anime.titles.romaji, anime.titles.userPreferred, anime.titles.native].filter(Boolean))];
-  return [anime.title].filter(Boolean);
+  const titleObj = anime?.title && typeof anime.title === 'object' ? anime.title : null;
+  const legacy = anime?.titles && typeof anime.titles === 'object' ? anime.titles : null;
+  const candidates = [
+    titleString(anime?.title),
+    titleObj?.english, titleObj?.romaji, titleObj?.userPreferred, titleObj?.native,
+    titleString(anime?.titles),
+    legacy?.english, legacy?.romaji, legacy?.userPreferred, legacy?.native
+  ];
+  return [...new Set(candidates.filter((value) => typeof value === 'string' && value))];
 }
 function matchingWatched(anime) {
   const aliases = titlesFor(anime).map(normalizeTitle).filter(Boolean);
@@ -51,7 +68,7 @@ function notify(message) {
   toastTimer = setTimeout(() => ui.toast.classList.remove('show'), 2600);
 }
 function titleOf(anime) {
-  return anime.titles?.english || anime.titles?.romaji || anime.title || 'Untitled anime';
+  return titleString(anime?.titles) || titleString(anime?.title) || 'Untitled anime';
 }
 function esc(text) {
   return String(text ?? '').replace(/[&<>"']/g, (char) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
@@ -105,7 +122,7 @@ async function searchAnime(nextPage = 1) {
   activeController?.abort();
   busy = true;
   ui.line.classList.remove('error');
-  ui.line.innerHTML = '<span class="mini-spinner"></span> Loading 100 anime from AniList...';
+  ui.line.innerHTML = '<span class="mini-spinner"></span> Loading 100 anime from AniList';
   ui.empty.hidden = true;
   if (nextPage === 1) {
     results = [];
@@ -125,9 +142,9 @@ async function searchAnime(nextPage = 1) {
         method: 'POST', headers: {'Content-Type':'application/json','Accept':'application/json'},
         body: JSON.stringify({ query: QUERY, variables: makeVariables(targetPage) }), signal: controller.signal
       });
-      if (!response.ok) throw new Error(response.status === 429 ? 'AniList is getting a lot of requests. Try again in a moment.' : `AniList returned an error (${response.status}).`);
+      if (!response.ok) throw new Error(response.status === 429 ? 'AniList is getting a lot of requests Try again in a moment' : `AniList returned an error (${response.status})`);
       const payload = await response.json();
-      if (payload.errors?.length) throw new Error(payload.errors[0].message || 'AniList could not complete that search.');
+      if (payload.errors?.length) throw new Error(payload.errors[0].message || 'AniList could not complete that search');
       return payload;
     }));
     if (thisRequest !== requestNumber) return;
@@ -137,7 +154,7 @@ async function searchAnime(nextPage = 1) {
     page = pageData[pageData.length - 1].pageInfo.currentPage;
     hasNextPage = pageData[pageData.length - 1].pageInfo.hasNextPage;
     if (currentView === 'browse') {
-      ui.line.textContent = results.length ? '' : 'No anime matched those filters.';
+      ui.line.textContent = results.length ? '' : 'No anime matched those filters';
       updateResultsHeading();
       renderResults();
       ui.loadMore.hidden = !hasNextPage;
@@ -147,7 +164,7 @@ async function searchAnime(nextPage = 1) {
     if (currentView === 'browse') {
       const timedOut = error.name === 'AbortError';
       const offline = error.message.includes('Failed to fetch') || timedOut;
-      ui.line.textContent = offline ? `${timedOut ? 'AniList took too long.' : 'AniList is offline.'} Showing your saved titles below.` : error.message;
+      ui.line.textContent = offline ? `${timedOut ? 'AniList took too long' : 'AniList is offline'} Showing your saved titles below` : error.message;
       ui.line.classList.add('error');
       if (!results.length) renderOfflineFallback();
     }
@@ -163,13 +180,14 @@ function renderOfflineFallback() {
   const term = normalizeTitle(ui.search.value);
   const localItems = watched.filter((entry) => !term || normalizeTitle(entry.title).includes(term)).slice(0, 20);
   ui.grid.innerHTML = localItems.map((entry) => {
-    const first = esc(entry.title.trim().charAt(0).toUpperCase() || 'A');
-    return `<article class="anime-card local-card"><div class="poster-wrap"><span class="poster-placeholder">${first}</span><span class="poster-shade"></span><span class="score-tag">ON YOUR LIST</span><span class="format-tag">SAVED</span></div><div class="card-body"><h3 class="card-title" title="${esc(entry.title)}">${esc(entry.title)}</h3><div class="card-meta">Saved on this device</div><div class="card-genres"><span class="genre-tag">Offline list</span></div><div class="card-actions"><span class="watched-button is-watched">✓ Watched</span><span class="details-link">AniList unavailable</span></div></div></article>`;
+    const entryTitle = titleString(entry.title) || 'Untitled anime';
+    const first = esc(entryTitle.trim().charAt(0).toUpperCase() || 'A');
+    return `<article class="anime-card local-card"><div class="poster-wrap"><span class="poster-placeholder">${first}</span><span class="poster-shade"></span><span class="score-tag">ON YOUR LIST</span><span class="format-tag">SAVED</span></div><div class="card-body"><h3 class="card-title" title="${esc(entryTitle)}">${esc(entryTitle)}</h3><div class="card-meta">Saved on this device</div><div class="card-genres"><span class="genre-tag">Offline list</span></div><div class="card-actions"><span class="watched-button is-watched">✓ Watched</span><span class="details-link">AniList unavailable</span></div></div></article>`;
   }).join('');
   ui.empty.hidden = localItems.length > 0;
   if (!localItems.length) {
-    ui.emptyTitle.textContent = term ? 'No saved title matches.' : 'No saved titles yet.';
-    ui.emptyCopy.textContent = term ? 'Try another title or reconnect to search the full AniList catalog.' : 'Reconnect to AniList to find and track anime.';
+    ui.emptyTitle.textContent = term ? 'No saved title matches' : 'No saved titles yet';
+    ui.emptyCopy.textContent = term ? 'Try another title or reconnect to search the full AniList catalog' : 'Reconnect to AniList to find and track anime';
   }
   ui.loadMore.hidden = true;
 }
@@ -188,8 +206,8 @@ function renderResults() {
   }).join('');
   ui.empty.hidden = results.length > 0;
   if (!results.length && !ui.line.classList.contains('error')) {
-    ui.emptyTitle.textContent = 'No anime found.';
-    ui.emptyCopy.textContent = 'Try a different title or loosen up the filters.';
+    ui.emptyTitle.textContent = 'No anime found';
+    ui.emptyCopy.textContent = 'Try a different title or loosen up the filters';
   }
   ui.grid.querySelectorAll('.watched-button').forEach((button) => button.addEventListener('click', () => toggleWatched(Number(button.dataset.animeId))));
 }
@@ -200,14 +218,15 @@ function renderShelf() {
   ui.grid.innerHTML = filtered.map((entry, index) => {
     const image = entry.coverImage;
     const watchedAlready = true;
+    const shelfTitle = titleString(entry.title) || 'Untitled anime';
     const subtitle = [entry.year, entry.format?.replaceAll('_',' '), entry.episodes ? `${entry.episodes} eps` : null].filter(Boolean).join(' · ') || 'Imported from your watch list';
     const tags = (entry.genres || []).slice(0,2).map((genre) => `<span class="genre-tag">${esc(genre)}</span>`).join('');
-    const placeholder = esc(entry.title.trim().charAt(0).toUpperCase() || 'A');
-    return `<article class="anime-card"><div class="poster-wrap">${image ? `<img class="poster" src="${esc(image)}" alt="Cover art for ${esc(entry.title)}" loading="lazy" onload="this.nextElementSibling.style.display='none'" onerror="this.style.display='none'">` : ''}<span class="poster-placeholder">${placeholder}</span><span class="poster-shade"></span>${entry.score ? `<span class="score-tag">★ ${esc(entry.score)}%</span>` : ''}<span class="format-tag">${esc((entry.format || 'WATCHED').replaceAll('_',' '))}</span></div><div class="card-body"><h3 class="card-title" title="${esc(entry.title)}">${esc(entry.title)}</h3><div class="card-meta">${esc(subtitle)}</div><div class="card-genres">${tags || '<span class="genre-tag">On your list</span>'}</div><div class="card-actions"><button class="watched-button ${watchedAlready ? 'is-watched' : ''}" data-entry-index="${index}" type="button">✓ Watched</button>${entry.id ? `<a class="details-link" href="https://anilist.co/anime/${entry.id}" target="_blank" rel="noreferrer">AniList ↗</a>` : '<span class="details-link">Logged</span>'}</div></div></article>`;
+    const placeholder = esc(shelfTitle.trim().charAt(0).toUpperCase() || 'A');
+    return `<article class="anime-card"><div class="poster-wrap">${image ? `<img class="poster" src="${esc(image)}" alt="Cover art for ${esc(shelfTitle)}" loading="lazy" onload="this.nextElementSibling.style.display='none'" onerror="this.style.display='none'">` : ''}<span class="poster-placeholder">${placeholder}</span><span class="poster-shade"></span>${entry.score ? `<span class="score-tag">★ ${esc(entry.score)}%</span>` : ''}<span class="format-tag">${esc((entry.format || 'WATCHED').replaceAll('_',' '))}</span></div><div class="card-body"><h3 class="card-title" title="${esc(shelfTitle)}">${esc(shelfTitle)}</h3><div class="card-meta">${esc(subtitle)}</div><div class="card-genres">${tags || '<span class="genre-tag">On your list</span>'}</div><div class="card-actions"><button class="watched-button ${watchedAlready ? 'is-watched' : ''}" data-entry-index="${index}" type="button">✓ Watched</button>${entry.id ? `<a class="details-link" href="https://anilist.co/anime/${entry.id}" target="_blank" rel="noreferrer">AniList ↗</a>` : '<span class="details-link">Logged</span>'}</div></div></article>`;
   }).join('');
   ui.empty.hidden = filtered.length > 0;
-  ui.emptyTitle.textContent = 'Your shelf is empty.';
-  ui.emptyCopy.textContent = 'Search for anime and tap “Mark watched” to start your list.';
+  ui.emptyTitle.textContent = 'Your shelf is empty';
+  ui.emptyCopy.textContent = 'Search for anime and tap “Mark watched” to start your list';
   ui.line.textContent = '';
   ui.grid.querySelectorAll('.watched-button').forEach((button) => button.addEventListener('click', () => {
     const index = Number(button.dataset.entryIndex);
@@ -261,6 +280,13 @@ function initializeList() {
   } catch {
     watched = [];
   }
+  watched = watched
+    .filter((entry) => entry && typeof entry === 'object')
+    .map((entry) => {
+      const title = titleString(entry.title) || 'Untitled anime';
+      const aliases = [...new Set([title, ...(Array.isArray(entry.aliases) ? entry.aliases : [entry.title]).map(titleString)])].filter(Boolean);
+      return { ...entry, title, aliases };
+    });
   updateCount();
   if (currentView === 'shelf') renderShelf();
   else if (results.length) renderResults();
@@ -285,7 +311,7 @@ async function importList(file) {
   try {
     const data = JSON.parse(await file.text());
     const entries = extractEntries(data);
-    if (!entries.length) throw new Error('Could not find anime titles in that JSON file.');
+    if (!entries.length) throw new Error('Could not find anime titles in that JSON file');
     let added = 0;
     for (const entry of entries) {
       const media = entry?.media || entry;
@@ -307,6 +333,36 @@ async function importList(file) {
     notify(added ? `Added ${added} anime to your list` : 'Those titles are already on your list');
   } catch (error) {
     notify(error.message || 'That file could not be imported');
+  }
+}
+
+async function loadHeroBanner() {
+  const host = document.getElementById('hero-banner');
+  const intro = document.querySelector('.intro');
+  if (!host || !intro) return;
+  try {
+    const sorts = [['POPULARITY_DESC'], ['TRENDING_DESC'], ['SCORE_DESC']];
+    const response = await fetch(API_URL, {
+      method: 'POST', headers: {'Content-Type':'application/json','Accept':'application/json'},
+      body: JSON.stringify({ query: BANNER_QUERY, variables: { page: 1, perPage: 30, sort: sorts[Math.floor(Math.random() * sorts.length)] } })
+    });
+    if (!response.ok) return;
+    const payload = await response.json();
+    if (payload.errors?.length) return;
+    const banners = (payload.data?.Page?.media || []).filter((item) => typeof item.bannerImage === 'string' && item.bannerImage);
+    if (!banners.length) return;
+    const pick = banners[Math.floor(Math.random() * banners.length)];
+    const img = new Image();
+    img.alt = '';
+    img.decoding = 'async';
+    img.onload = () => {
+      host.append(img);
+      intro.classList.add('banner-on');
+    };
+    img.onerror = () => {};
+    img.src = pick.bannerImage;
+  } catch {
+    /* Offline or blocked: keep the plain background. */
   }
 }
 
@@ -334,3 +390,4 @@ $('#import-file').addEventListener('change', (event) => {
 });
 initializeList();
 searchAnime(1);
+loadHeroBanner();
