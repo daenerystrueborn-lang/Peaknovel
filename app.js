@@ -123,12 +123,28 @@ function selectionKey(anime) {
 function bindSelectionButtons() {
   ui.grid.querySelectorAll('.select-anime').forEach((button) => button.addEventListener('click', () => {
     const key = button.dataset.selectionKey;
-    if (selectedAnime.has(key)) selectedAnime.delete(key);
+    const wasSelected = selectedAnime.has(key);
+    if (wasSelected) selectedAnime.delete(key);
     else selectedAnime.add(key);
-    const selected = selectedAnime.has(key);
+    const selected = !wasSelected;
     button.textContent = selected ? '✓ Selected' : 'Select';
     button.setAttribute('aria-pressed', String(selected));
     button.closest('.poster-card')?.classList.toggle('selected', selected);
+
+    // Selecting from Discover also logs the anime so the watched counter reflects the action.
+    if (selected && key.startsWith('anime-')) {
+      const anime = results.find((item) => selectionKey(item) === key);
+      if (anime && !matchingWatched(anime)) {
+        watched.push({
+          key: `anilist-${anime.id}`, id: anime.id, title: titleOf(anime), aliases: titlesFor(anime),
+          coverImage: anime.coverImage?.large || '', year: anime.seasonYear || null,
+          format: anime.format || '', episodes: anime.episodes || null,
+          genres: anime.genres || [], score: anime.averageScore || null
+        });
+        saveWatched();
+        notify('Added to your watched list');
+      }
+    }
     if (currentView === 'browse') updateResultsHeading();
     else ui.title.innerHTML = `My list <span class="results-count">${selectedAnime.size} selected</span>`;
   }));
