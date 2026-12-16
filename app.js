@@ -5,7 +5,7 @@ const QUERY = `query ($page:Int, $perPage:Int, $search:String, $genre_in:[String
   Page(page:$page, perPage:$perPage) {
     pageInfo { hasNextPage currentPage }
     media(type:ANIME, search:$search, genre_in:$genre_in, format_in:$format_in, seasonYear:$seasonYear, status:$status, sort:$sort, isAdult:$isAdult) {
-      id title { romaji english native userPreferred } coverImage { large } genres format episodes status seasonYear averageScore isAdult siteUrl
+      id title { romaji english native userPreferred } relations { edges { relationType node { id type } } } coverImage { large } genres format episodes status seasonYear averageScore isAdult siteUrl
     }
   }
 }`;
@@ -106,14 +106,33 @@ function matchingWatched(anime) {
   return watched.find((entry) => [...seriesKeysFor(entry.aliases || [entry.title])].some((key) => keys.has(key))) || null;
 }
 function uniqueAnime(items) {
+  const parent = new Map();
+  const find = (id) => {
+    if (!parent.has(id)) parent.set(id, id);
+    if (parent.get(id) !== id) parent.set(id, find(parent.get(id)));
+    return parent.get(id);
+  };
+  const join = (left, right) => {
+    const leftRoot = find(String(left));
+    const rightRoot = find(String(right));
+    if (leftRoot !== rightRoot) parent.set(rightRoot, leftRoot);
+  };
+  const franchiseRelations = new Set(['PREQUEL', 'SEQUEL', 'PARENT', 'SPIN_OFF', 'SIDE_STORY']);
+  items.forEach((anime) => {
+    (anime.relations?.edges || []).forEach(({ relationType, node }) => {
+      if (node?.id && franchiseRelations.has(relationType)) join(anime.id, node.id);
+    });
+  });
+
   const seenIds = new Set();
   const seenKeys = new Set();
   return items.filter((anime) => {
     const id = anime?.id;
     const hasId = id !== null && id !== undefined;
+    const root = hasId ? find(String(id)) : '';
     const keys = seriesKeysFor(titlesFor(anime));
-    const duplicate = (hasId && seenIds.has(id)) || [...keys].some((key) => seenKeys.has(key));
-    if (hasId) seenIds.add(id);
+    const duplicate = (hasId && seenIds.has(root)) || [...keys].some((key) => seenKeys.has(key));
+    if (hasId) seenIds.add(root);
     keys.forEach((key) => seenKeys.add(key));
     return !duplicate;
   });
