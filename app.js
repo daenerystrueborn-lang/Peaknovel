@@ -39,6 +39,16 @@ function titleString(value) {
 function normalizeTitle(value) {
   return titleString(value).toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
 }
+function franchiseTitle(value) {
+  return normalizeTitle(value)
+    .replace(/\b(the )?final season\b/g, '')
+    .replace(/\b(season|series) (\d+|one|two|three|four|five|six|seven|eight|nine|ten)\b/g, '')
+    .replace(/\b\d+(st|nd|rd|th) season\b/g, '')
+    .replace(/\bs\d+\b/g, '')
+    .replace(/\b(part|cour) (\d+|one|two|three|four)\b/g, '')
+    .replace(/\b(sequel|second season|third season|fourth season)\b/g, '')
+    .replace(/\s+/g, ' ').trim();
+}
 function titlesFor(anime) {
   const titleObj = anime?.title && typeof anime.title === 'object' ? anime.title : null;
   const legacy = anime?.titles && typeof anime.titles === 'object' ? anime.titles : null;
@@ -51,14 +61,14 @@ function titlesFor(anime) {
   return [...new Set(candidates.filter((value) => typeof value === 'string' && value))];
 }
 function matchingWatched(anime) {
-  const aliases = titlesFor(anime).map(normalizeTitle).filter(Boolean);
-  return watched.find((entry) => (entry.aliases || [entry.title]).some((title) => aliases.includes(normalizeTitle(title)))) || null;
+  const aliases = titlesFor(anime).map(franchiseTitle).filter(Boolean);
+  return watched.find((entry) => (entry.aliases || [entry.title]).some((title) => aliases.includes(franchiseTitle(title)))) || null;
 }
 function uniqueAnime(items) {
   const seenIds = new Set();
   const seenTitles = new Set();
   return items.filter((anime) => {
-    const title = normalizeTitle(titleOf(anime));
+    const title = franchiseTitle(titleOf(anime));
     if (seenIds.has(anime.id) || (title && seenTitles.has(title))) return false;
     seenIds.add(anime.id);
     if (title) seenTitles.add(title);
@@ -244,7 +254,7 @@ function renderResults() {
     const first = esc(displayTitle.trim().charAt(0).toUpperCase() || 'A');
     const key = selectionKey(anime);
     const selected = selectedAnime.has(key);
-    return `<article class="anime-card poster-card${selected ? ' selected' : ''}"><div class="poster-wrap">${image ? `<img class="poster" src="${esc(image)}" alt="${esc(displayTitle)} cover art" loading="lazy" onload="this.nextElementSibling.style.display='none'" onerror="this.style.display='none'">` : ''}<span class="poster-placeholder">${first}</span></div><button class="select-anime" type="button" data-selection-key="${esc(key)}" aria-pressed="${selected}">${selected ? '✓ Selected' : 'Select'}</button></article>`;
+    return `<article class="anime-card poster-card${selected ? ' selected' : ''}"><div class="poster-wrap">${image ? `<img class="poster" src="${esc(image)}" alt="${esc(displayTitle)} cover art" loading="lazy" onload="this.nextElementSibling.style.display='none'" onerror="this.style.display='none'">` : ''}<span class="poster-placeholder">${first}</span></div><div class="anime-card-title" title="${esc(displayTitle)}">${esc(displayTitle)}</div><button class="select-anime" type="button" data-selection-key="${esc(key)}" aria-pressed="${selected}">${selected ? '✓ Selected' : 'Select'}</button></article>`;
   }).join('');
   ui.empty.hidden = results.length > 0;
   if (!results.length && !ui.line.classList.contains('error')) {
@@ -263,7 +273,7 @@ function renderShelf() {
     const placeholder = esc(shelfTitle.trim().charAt(0).toUpperCase() || 'A');
     const key = entry.id ? `anime-${entry.id}` : `title-${normalizeTitle(shelfTitle)}`;
     const selected = selectedAnime.has(key);
-    return `<article class="anime-card poster-card${selected ? ' selected' : ''}"><div class="poster-wrap">${image ? `<img class="poster" src="${esc(image)}" alt="${esc(shelfTitle)} cover art" loading="lazy" onload="this.nextElementSibling.style.display='none'" onerror="this.style.display='none'">` : ''}<span class="poster-placeholder">${placeholder}</span></div><button class="select-anime" type="button" data-selection-key="${esc(key)}" aria-pressed="${selected}">${selected ? '✓ Selected' : 'Select'}</button></article>`;
+    return `<article class="anime-card poster-card${selected ? ' selected' : ''}"><div class="poster-wrap">${image ? `<img class="poster" src="${esc(image)}" alt="${esc(shelfTitle)} cover art" loading="lazy" onload="this.nextElementSibling.style.display='none'" onerror="this.style.display='none'">` : ''}<span class="poster-placeholder">${placeholder}</span></div><div class="anime-card-title" title="${esc(shelfTitle)}">${esc(shelfTitle)}</div><button class="select-anime" type="button" data-selection-key="${esc(key)}" aria-pressed="${selected}">${selected ? '✓ Selected' : 'Select'}</button></article>`;
   }).join('');
   ui.empty.hidden = filtered.length > 0;
   ui.emptyTitle.textContent = 'Your shelf is empty';
@@ -324,7 +334,7 @@ function initializeList() {
   const savedIds = new Set();
   const savedTitles = new Set();
   watched = watched.filter((entry) => {
-    const title = normalizeTitle(entry.title);
+    const title = franchiseTitle(entry.title);
     if ((entry.id && savedIds.has(entry.id)) || (title && savedTitles.has(title))) return false;
     if (entry.id) savedIds.add(entry.id);
     if (title) savedTitles.add(title);
