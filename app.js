@@ -22,6 +22,7 @@ const ui = {
 };
 let watched = [];
 let results = [];
+const selectedAnime = new Set();
 let page = 1;
 let hasNextPage = false;
 let busy = false;
@@ -37,6 +38,16 @@ function titleString(value) {
 }
 function normalizeTitle(value) {
   return titleString(value).toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
+}
+function franchiseTitle(value) {
+  return seriesKey(normalizeTitle(value)
+    .replace(/\b(the )?final season\b/g, '')
+    .replace(/\b(season|series) (\d+|one|two|three|four|five|six|seven|eight|nine|ten)\b/g, '')
+    .replace(/\b\d+(st|nd|rd|th) season\b/g, '')
+    .replace(/\bs\d+\b/g, '')
+    .replace(/\b(part|cour) (\d+|one|two|three|four)\b/g, '')
+    .replace(/\b(sequel|second season|third season|fourth season)\b/g, '')
+    .replace(/\s+/g, ' ').trim());
 }
 function titlesFor(anime) {
   const titleObj = anime?.title && typeof anime.title === 'object' ? anime.title : null;
@@ -85,20 +96,14 @@ function seriesKey(normalized) {
 function seriesKeysFor(titles) {
   const keys = new Set();
   for (const title of titles || []) {
-    const key = seriesKey(normalizeTitle(title));
+    const key = franchiseTitle(title);
     if (key) keys.add(key);
   }
   return keys;
 }
 function matchingWatched(anime) {
-  const titles = titlesFor(anime);
-  const aliases = titles.map(normalizeTitle).filter(Boolean);
-  const keys = seriesKeysFor(titles);
-  return watched.find((entry) => {
-    const entryTitles = entry.aliases || [entry.title];
-    if (entryTitles.some((title) => aliases.includes(normalizeTitle(title)))) return true;
-    return [...seriesKeysFor(entryTitles)].some((key) => keys.has(key));
-  }) || null;
+  const keys = seriesKeysFor(titlesFor(anime));
+  return watched.find((entry) => [...seriesKeysFor(entry.aliases || [entry.title])].some((key) => keys.has(key))) || null;
 }
 function uniqueAnime(items) {
   const seenIds = new Set();
@@ -184,7 +189,41 @@ function setView(view) {
 }
 function updateResultsHeading() {
   const query = ui.search.value.trim();
-  ui.title.innerHTML = `${esc(query ? `Results for “${query}”` : 'Popular right now')} <span class="results-count">${results.length ? `${results.length} shown` : ''}</span>`;
+  const count = results.length ? `${results.length} shown` : '';
+  const selected = selectedAnime.size ? ` · ${selectedAnime.size} selected` : '';
+  ui.title.innerHTML = `${esc(query ? `Results for “${query}”` : 'Popular right now')} <span class="results-count">${count}${selected}</span>`;
+}
+function selectionKey(anime) {
+  return `anime-${anime.id}`;
+}
+function bindSelectionButtons() {
+  ui.grid.querySelectorAll('.select-anime').forEach((button) => button.addEventListener('click', () => {
+    const key = button.dataset.selectionKey;
+    const wasSelected = selectedAnime.has(key);
+    if (wasSelected) selectedAnime.delete(key);
+    else selectedAnime.add(key);
+    const selected = !wasSelected;
+    button.textContent = selected ? '✓ Selected' : 'Select';
+    button.setAttribute('aria-pressed', String(selected));
+    button.closest('.poster-card')?.classList.toggle('selected', selected);
+
+    // Selecting from Discover also logs the anime so the watched counter reflects the action.
+    if (selected && key.startsWith('anime-')) {
+      const anime = results.find((item) => selectionKey(item) === key);
+      if (anime && !matchingWatched(anime)) {
+        watched.push({
+          key: `anilist-${anime.id}`, id: anime.id, title: titleOf(anime), aliases: titlesFor(anime),
+          coverImage: anime.coverImage?.large || '', year: anime.seasonYear || null,
+          format: anime.format || '', episodes: anime.episodes || null,
+          genres: anime.genres || [], score: anime.averageScore || null
+        });
+        saveWatched();
+        notify('Added to your watched list');
+      }
+    }
+    if (currentView === 'browse') updateResultsHeading();
+    else ui.title.innerHTML = `My list <span class="results-count">${selectedAnime.size} selected</span>`;
+  }));
 }
 function makeVariables(nextPage) {
   const selectedGenre = ui.genre.value;
@@ -279,24 +318,16 @@ function renderResults() {
     const displayTitle = titleOf(anime);
     const image = anime.coverImage?.large;
     const first = esc(displayTitle.trim().charAt(0).toUpperCase() || 'A');
-    return `<button class="anime-card poster-card" type="button" aria-label="Select ${esc(displayTitle)}" aria-pressed="false"><span class="poster-wrap">${image ? `<img class="poster" src="${esc(image)}" alt="${esc(displayTitle)} cover art" loading="lazy" onload="this.nextElementSibling.style.display='none'" onerror="this.style.display='none'">` : ''}<span class="poster-placeholder">${first}</span></span></button>`;
+    const key = selectionKey(anime);
+    const selected = selectedAnime.has(key);
+    return `<article class="anime-card poster-card${selected ? ' selected' : ''}"><div class="poster-wrap">${image ? `<img class="poster" src="${esc(image)}" alt="${esc(displayTitle)} cover art" loading="lazy" onload="this.nextElementSibling.style.display='none'" onerror="this.style.display='none'">` : ''}<span class="poster-placeholder">${first}</span></div><div class="anime-card-title" title="${esc(displayTitle)}">${esc(displayTitle)}</div><button class="select-anime" type="button" data-selection-key="${esc(key)}" aria-pressed="${selected}">${selected ? '✓ Selected' : 'Select'}</button></article>`;
   }).join('');
   ui.empty.hidden = results.length > 0;
   if (!results.length && !ui.line.classList.contains('error')) {
     ui.emptyTitle.textContent = 'No anime found';
     ui.emptyCopy.textContent = 'Try a different title or loosen up the filters';
   }
-  ui.grid.querySelectorAll('.poster-card').forEach((card) => card.addEventListener('click', () => {
-    const selected = !card.classList.contains('selected');
-    ui.grid.querySelectorAll('.poster-card').forEach((item) => {
-      item.classList.remove('selected');
-      item.setAttribute('aria-pressed', 'false');
-    });
-    if (selected) {
-      card.classList.add('selected');
-      card.setAttribute('aria-pressed', 'true');
-    }
-  }));
+  bindSelectionButtons();
 }
 function renderShelf() {
   const term = normalizeTitle(ui.search.value);
@@ -306,23 +337,15 @@ function renderShelf() {
     const shelfTitle = titleString(entry.title) || 'Untitled anime';
     const image = entry.coverImage;
     const placeholder = esc(shelfTitle.trim().charAt(0).toUpperCase() || 'A');
-    return `<button class="anime-card poster-card" type="button" aria-label="Select ${esc(shelfTitle)}" aria-pressed="false"><span class="poster-wrap">${image ? `<img class="poster" src="${esc(image)}" alt="${esc(shelfTitle)} cover art" loading="lazy" onload="this.nextElementSibling.style.display='none'" onerror="this.style.display='none'">` : ''}<span class="poster-placeholder">${placeholder}</span></span></button>`;
+    const key = entry.id ? `anime-${entry.id}` : `title-${normalizeTitle(shelfTitle)}`;
+    const selected = selectedAnime.has(key);
+    return `<article class="anime-card poster-card${selected ? ' selected' : ''}"><div class="poster-wrap">${image ? `<img class="poster" src="${esc(image)}" alt="${esc(shelfTitle)} cover art" loading="lazy" onload="this.nextElementSibling.style.display='none'" onerror="this.style.display='none'">` : ''}<span class="poster-placeholder">${placeholder}</span></div><div class="anime-card-title" title="${esc(shelfTitle)}">${esc(shelfTitle)}</div><button class="select-anime" type="button" data-selection-key="${esc(key)}" aria-pressed="${selected}">${selected ? '✓ Selected' : 'Select'}</button></article>`;
   }).join('');
   ui.empty.hidden = filtered.length > 0;
   ui.emptyTitle.textContent = 'Your shelf is empty';
   ui.emptyCopy.textContent = 'Search for anime and tap “Mark watched” to start your list';
   ui.line.textContent = '';
-  ui.grid.querySelectorAll('.poster-card').forEach((card) => card.addEventListener('click', () => {
-    const selected = !card.classList.contains('selected');
-    ui.grid.querySelectorAll('.poster-card').forEach((item) => {
-      item.classList.remove('selected');
-      item.setAttribute('aria-pressed', 'false');
-    });
-    if (selected) {
-      card.classList.add('selected');
-      card.setAttribute('aria-pressed', 'true');
-    }
-  }));
+  bindSelectionButtons();
 }
 function toggleWatched(id) {
   const anime = results.find((item) => item.id === id);
