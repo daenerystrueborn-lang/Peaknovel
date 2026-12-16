@@ -25,6 +25,9 @@ body{background-image:radial-gradient(ellipse at 78% 9%,#26304450 0,transparent 
 .page-footer{color:#818a99}.page-footer span:first-child{color:#a4acb9}
 @media(max-width:950px){.intro-art{right:205px;width:165px;opacity:.55}.art-caption{display:none}}
 @media(max-width:680px){.intro{min-height:175px}.intro-art{right:113px;top:29px;width:130px;height:130px;opacity:.42}.art-orbit{width:110px;height:110px;left:11px;top:4px}.art-sun{width:66px;height:66px;left:34px;top:25px}.art-label{font-size:11px;left:0;bottom:17px}.art-star{right:7px;top:7px;font-size:24px}.count-card{transform:none;box-shadow:3px 3px 0 #b3bdcc}.topbar{backdrop-filter:none}}
+.poster-card{display:block;width:100%;padding:0;text-align:left;color:inherit;cursor:pointer;appearance:none;background:#111721;border:1px solid #252c38;transition:border-color .16s ease,box-shadow .16s ease,transform .16s ease}.poster-card .poster-wrap{display:block;height:250px}.poster-card:hover{transform:translateY(-2px);border-color:#697383}.poster-card.selected,.poster-card[aria-pressed="true"]{border-color:#f5f7fb;box-shadow:0 0 0 2px #f5f7fb30,0 0 18px #f5f7fb17}.poster-card:focus-visible{outline:2px solid #f5f7fb;outline-offset:3px}.poster-card .poster-placeholder{pointer-events:none}
+@media(max-width:680px){.poster-card .poster-wrap{height:240px}}
+@media(max-width:390px){.poster-card .poster-wrap{height:205px}}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{scroll-behavior:auto!important;animation-duration:.01ms!important;transition-duration:.01ms!important}}
 
 
