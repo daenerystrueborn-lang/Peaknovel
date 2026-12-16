@@ -49,20 +49,92 @@ function titlesFor(anime) {
   ];
   return [...new Set(candidates.filter((value) => typeof value === 'string' && value))];
 }
+const SERIES_DECORATION = /^(season|part|cour|final|movie|film|special|ova|oad|stage|act|chapter|volume|vol|series|run|episode|ep|extra|compilation|recap|the)s?\d*$/;
+function seriesKey(normalized) {
+  if (!normalized) return '';
+  const tokens = normalized.split(' ').filter(Boolean);
+  let decorated = false;
+  let versionDigit = false;
+  while (tokens.length > 1) {
+    const last = tokens[tokens.length - 1];
+    const prev = tokens[tokens.length - 2];
+    if (SERIES_DECORATION.test(last)) {
+      tokens.pop();
+      decorated = true;
+      continue;
+    }
+    if (/^\d+(st|nd|rd|th)?$/.test(last)) {
+      const ordinal = /(st|nd|rd|th)$/.test(last);
+      const prevIsDecoration = SERIES_DECORATION.test(prev);
+      const prevIsDigit = /^\d+$/.test(prev);
+      if (prevIsDecoration || prevIsDigit || versionDigit || (ordinal && decorated)) {
+        tokens.pop();
+        if (prevIsDigit) versionDigit = true;
+        continue;
+      }
+      break;
+    }
+    if (/^(ii|iii|iv|v|vi|vii|viii|ix|x|i)$/.test(last)) {
+      tokens.pop();
+      continue;
+    }
+    break;
+  }
+  return tokens.join(' ');
+}
+function seriesKeysFor(titles) {
+  const keys = new Set();
+  for (const title of titles || []) {
+    const key = seriesKey(normalizeTitle(title));
+    if (key) keys.add(key);
+  }
+  return keys;
+}
 function matchingWatched(anime) {
-  const aliases = titlesFor(anime).map(normalizeTitle).filter(Boolean);
-  return watched.find((entry) => (entry.aliases || [entry.title]).some((title) => aliases.includes(normalizeTitle(title)))) || null;
+  const titles = titlesFor(anime);
+  const aliases = titles.map(normalizeTitle).filter(Boolean);
+  const keys = seriesKeysFor(titles);
+  return watched.find((entry) => {
+    const entryTitles = entry.aliases || [entry.title];
+    if (entryTitles.some((title) => aliases.includes(normalizeTitle(title)))) return true;
+    return [...seriesKeysFor(entryTitles)].some((key) => keys.has(key));
+  }) || null;
 }
 function uniqueAnime(items) {
   const seenIds = new Set();
-  const seenTitles = new Set();
+  const seenKeys = new Set();
   return items.filter((anime) => {
-    const title = normalizeTitle(titleOf(anime));
-    if (seenIds.has(anime.id) || (title && seenTitles.has(title))) return false;
-    seenIds.add(anime.id);
-    if (title) seenTitles.add(title);
-    return true;
+    const id = anime?.id;
+    const hasId = id !== null && id !== undefined;
+    const keys = seriesKeysFor(titlesFor(anime));
+    const duplicate = (hasId && seenIds.has(id)) || [...keys].some((key) => seenKeys.has(key));
+    if (hasId) seenIds.add(id);
+    keys.forEach((key) => seenKeys.add(key));
+    return !duplicate;
   });
+}
+function collapseWatched(list) {
+  const kept = [];
+  const byKey = new Map();
+  const seenIds = new Set();
+  for (const entry of list) {
+    const id = entry.id;
+    const hasId = id !== null && id !== undefined;
+    const keys = [...seriesKeysFor(entry.aliases || [entry.title])];
+    const mate = keys.map((key) => byKey.get(key)).find(Boolean) || null;
+    const duplicate = (hasId && seenIds.has(id)) || mate !== null;
+    if (hasId) seenIds.add(id);
+    if (duplicate) {
+      if (mate) {
+        mate.aliases = [...new Set([...(mate.aliases || []), ...(entry.aliases || []), entry.title].filter(Boolean))];
+      }
+      keys.forEach((key) => { if (!byKey.has(key)) byKey.set(key, mate); });
+      continue;
+    }
+    keys.forEach((key) => byKey.set(key, entry));
+    kept.push(entry);
+  }
+  return kept;
 }
 function saveWatched() {
   localStorage.setItem(STORAGE_KEY, JSON.stringify(watched));
@@ -302,15 +374,7 @@ function initializeList() {
       const aliases = [...new Set([title, ...(Array.isArray(entry.aliases) ? entry.aliases : [entry.title]).map(titleString)])].filter(Boolean);
       return { ...entry, title, aliases };
     });
-  const savedIds = new Set();
-  const savedTitles = new Set();
-  watched = watched.filter((entry) => {
-    const title = normalizeTitle(entry.title);
-    if ((entry.id && savedIds.has(entry.id)) || (title && savedTitles.has(title))) return false;
-    if (entry.id) savedIds.add(entry.id);
-    if (title) savedTitles.add(title);
-    return true;
-  });
+  watched = collapseWatched(watched);
   saveWatched();
   updateCount();
   if (currentView === 'shelf') renderShelf();
@@ -341,8 +405,11 @@ async function importList(file) {
     for (const entry of entries) {
       const media = entry?.media || entry;
       const title = titleFromImported(entry);
-      if (!title || watched.some((item) => normalizeTitle(item.title) === normalizeTitle(title))) continue;
+      if (!title) continue;
       const titles = typeof media.title === 'object' && media.title ? Object.values(media.title).filter((v) => typeof v === 'string' && v) : [title];
+      const incomingKeys = seriesKeysFor([title, ...titles]);
+      const alreadyListed = watched.some((item) => normalizeTitle(item.title) === normalizeTitle(title) || [...seriesKeysFor(item.aliases || [item.title])].some((key) => incomingKeys.has(key)));
+      if (alreadyListed) continue;
       const cover = media.coverImage;
       watched.push({
         key: media.id ? `anilist-${media.id}` : `imported-${normalizeTitle(title)}`,
