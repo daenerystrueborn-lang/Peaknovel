@@ -53,6 +53,17 @@ function matchingWatched(anime) {
   const aliases = titlesFor(anime).map(normalizeTitle).filter(Boolean);
   return watched.find((entry) => (entry.aliases || [entry.title]).some((title) => aliases.includes(normalizeTitle(title)))) || null;
 }
+function uniqueAnime(items) {
+  const seenIds = new Set();
+  const seenTitles = new Set();
+  return items.filter((anime) => {
+    const title = normalizeTitle(titleOf(anime));
+    if (seenIds.has(anime.id) || (title && seenTitles.has(title))) return false;
+    seenIds.add(anime.id);
+    if (title) seenTitles.add(title);
+    return true;
+  });
+}
 function saveWatched() {
   localStorage.setItem(STORAGE_KEY, JSON.stringify(watched));
   updateCount();
@@ -150,7 +161,7 @@ async function searchAnime(nextPage = 1) {
     if (thisRequest !== requestNumber) return;
     const pageData = pagePayloads.map((payload) => payload.data.Page);
     const loadedAnime = pageData.flatMap((data) => data.media);
-    results = nextPage === 1 ? loadedAnime : results.concat(loadedAnime);
+    results = uniqueAnime(nextPage === 1 ? loadedAnime : results.concat(loadedAnime));
     page = pageData[pageData.length - 1].pageInfo.currentPage;
     hasNextPage = pageData[pageData.length - 1].pageInfo.hasNextPage;
     if (currentView === 'browse') {
@@ -194,47 +205,51 @@ function renderOfflineFallback() {
 function renderResults() {
   ui.grid.innerHTML = results.map((anime) => {
     const displayTitle = titleOf(anime);
-    const watchedEntry = matchingWatched(anime);
     const image = anime.coverImage?.large;
-    const meta = [anime.seasonYear, anime.format?.replaceAll('_',' '), anime.episodes ? `${anime.episodes} eps` : null].filter(Boolean).join(' · ');
-    const genres = (anime.genres || []).slice(0, 2).map((genre) => `<span class="genre-tag">${esc(genre)}</span>`).join('');
     const first = esc(displayTitle.trim().charAt(0).toUpperCase() || 'A');
-    return `<article class="anime-card">
-      <div class="poster-wrap">${image ? `<img class="poster" src="${esc(image)}" alt="Cover art for ${esc(displayTitle)}" loading="lazy" onload="this.nextElementSibling.style.display='none'" onerror="this.style.display='none'">` : ''}<span class="poster-placeholder">${first}</span><span class="poster-shade"></span>${anime.averageScore ? `<span class="score-tag">★ ${Math.round(anime.averageScore)}%</span>` : ''}${anime.isAdult ? '<span class="adult-tag">18+</span>' : ''}<span class="format-tag">${esc((anime.format || 'ANIME').replaceAll('_',' '))}</span></div>
-      <div class="card-body"><h3 class="card-title" title="${esc(displayTitle)}">${esc(displayTitle)}</h3><div class="card-meta">${esc(meta || 'AniList anime')}</div><div class="card-genres">${genres || '<span class="genre-tag">Anime</span>'}</div>
-      <div class="card-actions"><button class="watched-button ${watchedEntry ? 'is-watched' : ''}" data-anime-id="${anime.id}" type="button">${watchedEntry ? '✓ Watched' : '+ Mark watched'}</button><a class="details-link" href="${esc(anime.siteUrl || `https://anilist.co/anime/${anime.id}`)}" target="_blank" rel="noreferrer">AniList ↗</a></div></div></article>`;
+    return `<button class="anime-card poster-card" type="button" aria-label="Select ${esc(displayTitle)}" aria-pressed="false"><span class="poster-wrap">${image ? `<img class="poster" src="${esc(image)}" alt="${esc(displayTitle)} cover art" loading="lazy" onload="this.nextElementSibling.style.display='none'" onerror="this.style.display='none'">` : ''}<span class="poster-placeholder">${first}</span></span></button>`;
   }).join('');
   ui.empty.hidden = results.length > 0;
   if (!results.length && !ui.line.classList.contains('error')) {
     ui.emptyTitle.textContent = 'No anime found';
     ui.emptyCopy.textContent = 'Try a different title or loosen up the filters';
   }
-  ui.grid.querySelectorAll('.watched-button').forEach((button) => button.addEventListener('click', () => toggleWatched(Number(button.dataset.animeId))));
+  ui.grid.querySelectorAll('.poster-card').forEach((card) => card.addEventListener('click', () => {
+    const selected = !card.classList.contains('selected');
+    ui.grid.querySelectorAll('.poster-card').forEach((item) => {
+      item.classList.remove('selected');
+      item.setAttribute('aria-pressed', 'false');
+    });
+    if (selected) {
+      card.classList.add('selected');
+      card.setAttribute('aria-pressed', 'true');
+    }
+  }));
 }
 function renderShelf() {
   const term = normalizeTitle(ui.search.value);
   const filtered = watched.filter((entry) => !term || normalizeTitle(entry.title).includes(term) || (entry.aliases || []).some((title) => normalizeTitle(title).includes(term)));
   ui.title.innerHTML = `My list <span class="results-count">${filtered.length.toLocaleString()} of ${watched.length.toLocaleString()} titles</span>`;
-  ui.grid.innerHTML = filtered.map((entry, index) => {
-    const image = entry.coverImage;
-    const watchedAlready = true;
+  ui.grid.innerHTML = filtered.map((entry) => {
     const shelfTitle = titleString(entry.title) || 'Untitled anime';
-    const subtitle = [entry.year, entry.format?.replaceAll('_',' '), entry.episodes ? `${entry.episodes} eps` : null].filter(Boolean).join(' · ') || 'Imported from your watch list';
-    const tags = (entry.genres || []).slice(0,2).map((genre) => `<span class="genre-tag">${esc(genre)}</span>`).join('');
+    const image = entry.coverImage;
     const placeholder = esc(shelfTitle.trim().charAt(0).toUpperCase() || 'A');
-    return `<article class="anime-card"><div class="poster-wrap">${image ? `<img class="poster" src="${esc(image)}" alt="Cover art for ${esc(shelfTitle)}" loading="lazy" onload="this.nextElementSibling.style.display='none'" onerror="this.style.display='none'">` : ''}<span class="poster-placeholder">${placeholder}</span><span class="poster-shade"></span>${entry.score ? `<span class="score-tag">★ ${esc(entry.score)}%</span>` : ''}<span class="format-tag">${esc((entry.format || 'WATCHED').replaceAll('_',' '))}</span></div><div class="card-body"><h3 class="card-title" title="${esc(shelfTitle)}">${esc(shelfTitle)}</h3><div class="card-meta">${esc(subtitle)}</div><div class="card-genres">${tags || '<span class="genre-tag">On your list</span>'}</div><div class="card-actions"><button class="watched-button ${watchedAlready ? 'is-watched' : ''}" data-entry-index="${index}" type="button">✓ Watched</button>${entry.id ? `<a class="details-link" href="https://anilist.co/anime/${entry.id}" target="_blank" rel="noreferrer">AniList ↗</a>` : '<span class="details-link">Logged</span>'}</div></div></article>`;
+    return `<button class="anime-card poster-card" type="button" aria-label="Select ${esc(shelfTitle)}" aria-pressed="false"><span class="poster-wrap">${image ? `<img class="poster" src="${esc(image)}" alt="${esc(shelfTitle)} cover art" loading="lazy" onload="this.nextElementSibling.style.display='none'" onerror="this.style.display='none'">` : ''}<span class="poster-placeholder">${placeholder}</span></span></button>`;
   }).join('');
   ui.empty.hidden = filtered.length > 0;
   ui.emptyTitle.textContent = 'Your shelf is empty';
   ui.emptyCopy.textContent = 'Search for anime and tap “Mark watched” to start your list';
   ui.line.textContent = '';
-  ui.grid.querySelectorAll('.watched-button').forEach((button) => button.addEventListener('click', () => {
-    const index = Number(button.dataset.entryIndex);
-    const actualIndex = watched.indexOf(filtered[index]);
-    if (actualIndex !== -1) watched.splice(actualIndex, 1);
-    saveWatched();
-    renderShelf();
-    notify('Removed from your list');
+  ui.grid.querySelectorAll('.poster-card').forEach((card) => card.addEventListener('click', () => {
+    const selected = !card.classList.contains('selected');
+    ui.grid.querySelectorAll('.poster-card').forEach((item) => {
+      item.classList.remove('selected');
+      item.setAttribute('aria-pressed', 'false');
+    });
+    if (selected) {
+      card.classList.add('selected');
+      card.setAttribute('aria-pressed', 'true');
+    }
   }));
 }
 function toggleWatched(id) {
@@ -287,6 +302,16 @@ function initializeList() {
       const aliases = [...new Set([title, ...(Array.isArray(entry.aliases) ? entry.aliases : [entry.title]).map(titleString)])].filter(Boolean);
       return { ...entry, title, aliases };
     });
+  const savedIds = new Set();
+  const savedTitles = new Set();
+  watched = watched.filter((entry) => {
+    const title = normalizeTitle(entry.title);
+    if ((entry.id && savedIds.has(entry.id)) || (title && savedTitles.has(title))) return false;
+    if (entry.id) savedIds.add(entry.id);
+    if (title) savedTitles.add(title);
+    return true;
+  });
+  saveWatched();
   updateCount();
   if (currentView === 'shelf') renderShelf();
   else if (results.length) renderResults();
