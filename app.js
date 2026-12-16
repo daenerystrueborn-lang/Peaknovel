@@ -10,6 +10,11 @@ const QUERY = `query ($page:Int, $perPage:Int, $search:String, $genre_in:[String
   }
 }`;
 
+const BANNER_QUERY = `query ($page:Int, $perPage:Int, $sort:[MediaSort]) {
+  Page(page:$page, perPage:$perPage) {
+    media(type:ANIME, sort:$sort, isAdult:false) { id bannerImage title { romaji english } }
+  }
+}`;
 const $ = (selector) => document.querySelector(selector);
 const ui = {
   searchForm: $('#search-form'), search: $('#search-input'), genre: $('#genre-filter'), format: $('#format-filter'), year: $('#year-filter'), status: $('#status-filter'), sort: $('#sort-filter'), adult: $('#adult-filter'),
@@ -117,7 +122,7 @@ async function searchAnime(nextPage = 1) {
   activeController?.abort();
   busy = true;
   ui.line.classList.remove('error');
-  ui.line.innerHTML = '<span class="mini-spinner"></span> Loading 100 anime from AniList...';
+  ui.line.innerHTML = '<span class="mini-spinner"></span> Loading 100 anime from AniList';
   ui.empty.hidden = true;
   if (nextPage === 1) {
     results = [];
@@ -137,9 +142,9 @@ async function searchAnime(nextPage = 1) {
         method: 'POST', headers: {'Content-Type':'application/json','Accept':'application/json'},
         body: JSON.stringify({ query: QUERY, variables: makeVariables(targetPage) }), signal: controller.signal
       });
-      if (!response.ok) throw new Error(response.status === 429 ? 'AniList is getting a lot of requests. Try again in a moment.' : `AniList returned an error (${response.status}).`);
+      if (!response.ok) throw new Error(response.status === 429 ? 'AniList is getting a lot of requests Try again in a moment' : `AniList returned an error (${response.status})`);
       const payload = await response.json();
-      if (payload.errors?.length) throw new Error(payload.errors[0].message || 'AniList could not complete that search.');
+      if (payload.errors?.length) throw new Error(payload.errors[0].message || 'AniList could not complete that search');
       return payload;
     }));
     if (thisRequest !== requestNumber) return;
@@ -149,7 +154,7 @@ async function searchAnime(nextPage = 1) {
     page = pageData[pageData.length - 1].pageInfo.currentPage;
     hasNextPage = pageData[pageData.length - 1].pageInfo.hasNextPage;
     if (currentView === 'browse') {
-      ui.line.textContent = results.length ? '' : 'No anime matched those filters.';
+      ui.line.textContent = results.length ? '' : 'No anime matched those filters';
       updateResultsHeading();
       renderResults();
       ui.loadMore.hidden = !hasNextPage;
@@ -159,7 +164,7 @@ async function searchAnime(nextPage = 1) {
     if (currentView === 'browse') {
       const timedOut = error.name === 'AbortError';
       const offline = error.message.includes('Failed to fetch') || timedOut;
-      ui.line.textContent = offline ? `${timedOut ? 'AniList took too long.' : 'AniList is offline.'} Showing your saved titles below.` : error.message;
+      ui.line.textContent = offline ? `${timedOut ? 'AniList took too long' : 'AniList is offline'} Showing your saved titles below` : error.message;
       ui.line.classList.add('error');
       if (!results.length) renderOfflineFallback();
     }
@@ -181,8 +186,8 @@ function renderOfflineFallback() {
   }).join('');
   ui.empty.hidden = localItems.length > 0;
   if (!localItems.length) {
-    ui.emptyTitle.textContent = term ? 'No saved title matches.' : 'No saved titles yet.';
-    ui.emptyCopy.textContent = term ? 'Try another title or reconnect to search the full AniList catalog.' : 'Reconnect to AniList to find and track anime.';
+    ui.emptyTitle.textContent = term ? 'No saved title matches' : 'No saved titles yet';
+    ui.emptyCopy.textContent = term ? 'Try another title or reconnect to search the full AniList catalog' : 'Reconnect to AniList to find and track anime';
   }
   ui.loadMore.hidden = true;
 }
@@ -201,8 +206,8 @@ function renderResults() {
   }).join('');
   ui.empty.hidden = results.length > 0;
   if (!results.length && !ui.line.classList.contains('error')) {
-    ui.emptyTitle.textContent = 'No anime found.';
-    ui.emptyCopy.textContent = 'Try a different title or loosen up the filters.';
+    ui.emptyTitle.textContent = 'No anime found';
+    ui.emptyCopy.textContent = 'Try a different title or loosen up the filters';
   }
   ui.grid.querySelectorAll('.watched-button').forEach((button) => button.addEventListener('click', () => toggleWatched(Number(button.dataset.animeId))));
 }
@@ -220,8 +225,8 @@ function renderShelf() {
     return `<article class="anime-card"><div class="poster-wrap">${image ? `<img class="poster" src="${esc(image)}" alt="Cover art for ${esc(shelfTitle)}" loading="lazy" onload="this.nextElementSibling.style.display='none'" onerror="this.style.display='none'">` : ''}<span class="poster-placeholder">${placeholder}</span><span class="poster-shade"></span>${entry.score ? `<span class="score-tag">★ ${esc(entry.score)}%</span>` : ''}<span class="format-tag">${esc((entry.format || 'WATCHED').replaceAll('_',' '))}</span></div><div class="card-body"><h3 class="card-title" title="${esc(shelfTitle)}">${esc(shelfTitle)}</h3><div class="card-meta">${esc(subtitle)}</div><div class="card-genres">${tags || '<span class="genre-tag">On your list</span>'}</div><div class="card-actions"><button class="watched-button ${watchedAlready ? 'is-watched' : ''}" data-entry-index="${index}" type="button">✓ Watched</button>${entry.id ? `<a class="details-link" href="https://anilist.co/anime/${entry.id}" target="_blank" rel="noreferrer">AniList ↗</a>` : '<span class="details-link">Logged</span>'}</div></div></article>`;
   }).join('');
   ui.empty.hidden = filtered.length > 0;
-  ui.emptyTitle.textContent = 'Your shelf is empty.';
-  ui.emptyCopy.textContent = 'Search for anime and tap “Mark watched” to start your list.';
+  ui.emptyTitle.textContent = 'Your shelf is empty';
+  ui.emptyCopy.textContent = 'Search for anime and tap “Mark watched” to start your list';
   ui.line.textContent = '';
   ui.grid.querySelectorAll('.watched-button').forEach((button) => button.addEventListener('click', () => {
     const index = Number(button.dataset.entryIndex);
@@ -306,7 +311,7 @@ async function importList(file) {
   try {
     const data = JSON.parse(await file.text());
     const entries = extractEntries(data);
-    if (!entries.length) throw new Error('Could not find anime titles in that JSON file.');
+    if (!entries.length) throw new Error('Could not find anime titles in that JSON file');
     let added = 0;
     for (const entry of entries) {
       const media = entry?.media || entry;
@@ -328,6 +333,36 @@ async function importList(file) {
     notify(added ? `Added ${added} anime to your list` : 'Those titles are already on your list');
   } catch (error) {
     notify(error.message || 'That file could not be imported');
+  }
+}
+
+async function loadHeroBanner() {
+  const host = document.getElementById('hero-banner');
+  const intro = document.querySelector('.intro');
+  if (!host || !intro) return;
+  try {
+    const sorts = [['POPULARITY_DESC'], ['TRENDING_DESC'], ['SCORE_DESC']];
+    const response = await fetch(API_URL, {
+      method: 'POST', headers: {'Content-Type':'application/json','Accept':'application/json'},
+      body: JSON.stringify({ query: BANNER_QUERY, variables: { page: 1, perPage: 30, sort: sorts[Math.floor(Math.random() * sorts.length)] } })
+    });
+    if (!response.ok) return;
+    const payload = await response.json();
+    if (payload.errors?.length) return;
+    const banners = (payload.data?.Page?.media || []).filter((item) => typeof item.bannerImage === 'string' && item.bannerImage);
+    if (!banners.length) return;
+    const pick = banners[Math.floor(Math.random() * banners.length)];
+    const img = new Image();
+    img.alt = '';
+    img.decoding = 'async';
+    img.onload = () => {
+      host.append(img);
+      intro.classList.add('banner-on');
+    };
+    img.onerror = () => {};
+    img.src = pick.bannerImage;
+  } catch {
+    /* Offline or blocked: keep the plain background. */
   }
 }
 
@@ -355,3 +390,4 @@ $('#import-file').addEventListener('change', (event) => {
 });
 initializeList();
 searchAnime(1);
+loadHeroBanner();
