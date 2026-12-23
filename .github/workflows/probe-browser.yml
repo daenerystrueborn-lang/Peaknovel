@@ -1,0 +1,37 @@
+# Diagnostic v2: headful Chromium under Xvfb + stealth + Turnstile
+# checkbox click. Tells us whether a browser can pass Cloudflare's
+# interactive challenge from a runner IP, and whether the clearance
+# cookie then lets plain HTTP through. Manual only.
+name: Probe Shoob browser
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe-browser:
+    name: Probe browser
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          pip install --quiet curl_cffi playwright playwright-stealth
+          python3 -m playwright install --with-deps chromium
+          sudo apt-get update -qq && sudo apt-get install -y -qq xvfb
+
+      - name: Run browser probe
+        run: xvfb-run -a python3 shoob-downloader/probe_browser2.py
+
+      - name: Upload screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: probe2-screenshots
+          path: /tmp/probe2_cards.png
+          retention-days: 7
+          if-no-files-found: ignore
