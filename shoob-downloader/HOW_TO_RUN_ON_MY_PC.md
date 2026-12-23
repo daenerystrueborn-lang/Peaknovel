@@ -8,7 +8,15 @@ Python — nothing else.
 
 1. **Install Python:** go to https://www.python.org/downloads/
    Download and install Python. On the first screen, **tick the box
-   "Add python.exe to PATH"**, then click Install.
+   "Add python.exe to PATH"**, then click Install. If you already
+   installed Python but see `'pip' is not recognized` / `'python' is
+   not recognized`, run the installer again, tick that box, and click
+   **Modify** (or uninstall and reinstall with the box ticked).
+   **Close and reopen PowerShell** after installing — the new PATH
+   only loads in a fresh window. Test it: `python --version` and
+   `pip --version` should both print a version number. If `python`
+   works but `pip` does not, use `python -m pip` instead of `pip`
+   everywhere (it does the same thing).
 2. **Get the files:** go to
    https://github.com/daenerystrueborn-lang/Peaknovel
    Click the green **Code** button → **Download ZIP**. Unzip it
