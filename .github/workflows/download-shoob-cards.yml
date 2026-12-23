@@ -1,0 +1,66 @@
+# Download the full shoob.gg card catalog from a GitHub-hosted runner.
+#
+# Why a runner? shoob.gg (Cloudflare) drops TLS handshakes from some
+# datacenter/sandbox egress IPs before sending a certificate, so the
+# script may not be able to run from every environment. GitHub-hosted
+# runners have their own egress; the smoke test below fails fast if
+# shoob.gg is unreachable from there too.
+#
+# Manual only: run it from the Actions tab, or:
+#   gh workflow run download-shoob-cards.yml --ref <branch>
+# The catalog is split into 4 shards, each zipped and uploaded as its
+# own artifact (download them from the run page within 7 days).
+name: Download Shoob cards
+
+on:
+  workflow_dispatch:
+    inputs:
+      workers:
+        description: Parallel downloads per shard
+        default: "8"
+      delay:
+        description: Minimum seconds between request starts
+        default: "0.1"
+
+permissions:
+  contents: read
+
+jobs:
+  download:
+    name: Shard ${{ matrix.shard }}/4
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+
+      # Fail fast (before the hours-long crawl) if shoob.gg is unreachable
+      # from the runner, and prove the downloader works end to end.
+      - name: Smoke test (5 cards)
+        run: |
+          python3 shoob-downloader/download_cards.py \
+            --limit 5 --workers 2 --delay 0.1 --output-dir /tmp/smoke
+          test "$(find /tmp/smoke/cards -type f | wc -l)" -eq 5
+
+      - name: Download shard ${{ matrix.shard }}
+        run: |
+          python3 shoob-downloader/download_cards.py \
+            --shard ${{ matrix.shard }} --shards 4 \
+            --workers "${{ inputs.workers }}" --delay "${{ inputs.delay }}" \
+            --output-dir "shoob-cards-shard-${{ matrix.shard }}"
+
+      - name: Zip shard (keep even on partial failure)
+        if: always()
+        run: zip -r "shoob-cards-shard-${{ matrix.shard }}.zip" "shoob-cards-shard-${{ matrix.shard }}"
+
+      - name: Upload artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shoob-cards-shard-${{ matrix.shard }}
+          path: shoob-cards-shard-${{ matrix.shard }}.zip
+          retention-days: 7
+          if-no-files-found: error
