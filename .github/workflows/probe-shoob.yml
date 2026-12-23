@@ -1,0 +1,35 @@
+# Diagnostic only: reports how Cloudflare treats this runner's IP
+# (urllib vs Chrome-fingerprint vs real headless Chromium), so the
+# downloader can be adapted. Manual only.
+name: Probe Shoob reachability
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: Probe
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          pip install --quiet curl_cffi playwright
+          python3 -m playwright install --with-deps chromium
+
+      - name: Run probe
+        run: python3 shoob-downloader/probe_shoob.py
+
+      - name: Upload probe screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: probe-screenshot
+          path: /tmp/probe_cards.png
+          retention-days: 7
+          if-no-files-found: ignore
