@@ -1,0 +1,77 @@
+# Download the full mazoku.cc card catalog from a GitHub-hosted runner.
+# Manual only: run it from the Actions tab, or:
+#   gh workflow run download-mazoku-cards.yml --ref <branch>
+# The catalog is split into 4 shards, each zipped and uploaded as its
+# own artifact (download them from the run page within 7 days).
+name: Download Mazoku cards
+
+on:
+  workflow_dispatch:
+    inputs:
+      workers:
+        description: Parallel downloads per shard
+        default: "8"
+      delay:
+        description: Minimum seconds between request starts
+        default: "0.1"
+
+permissions:
+  contents: read
+
+jobs:
+  download:
+    name: Shard ${{ matrix.shard }}/4
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install curl_cffi
+        run: pip install --quiet curl_cffi
+
+      - name: Diagnose reachability (non-fatal)
+        continue-on-error: true
+        run: |
+          for u in \
+            "https://mazoku.cc/sitemap.xml" \
+            "https://mazoku.cc/cards" \
+            "https://cdn7.mazoku.cc/cards/301d06f7-0f73-4d41-891f-ffc6c05db1f0.avif?width=750"; do
+            code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 20 -A "Mozilla/5.0" "$u" || echo "000")
+            echo "$code  $u"
+          done
+
+      - name: Smoke test (5 cards)
+        run: |
+          python3 mazoku-downloader/download_cards.py \
+            --limit 5 --workers 2 --delay 0.1 --output-dir /tmp/smoke
+          test "$(find /tmp/smoke/cards -type f | wc -l)" -eq 5
+
+      - name: Download shard ${{ matrix.shard }}
+        run: |
+          python3 mazoku-downloader/download_cards.py \
+            --shard ${{ matrix.shard }} --shards 4 \
+            --workers "${{ inputs.workers }}" --delay "${{ inputs.delay }}" \
+            --output-dir "mazoku-cards-shard-${{ matrix.shard }}"
+
+      - name: Zip shard (keep even on partial failure)
+        if: always()
+        run: |
+          if [ -d "mazoku-cards-shard-${{ matrix.shard }}" ] && \
+             [ -n "$(find "mazoku-cards-shard-${{ matrix.shard }}" -type f | head -1)" ]; then
+            zip -r "mazoku-cards-shard-${{ matrix.shard }}.zip" "mazoku-cards-shard-${{ matrix.shard }}"
+          else
+            echo "No output for shard ${{ matrix.shard }} (download failed or skipped) - nothing to zip."
+          fi
+
+      - name: Upload artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mazoku-cards-shard-${{ matrix.shard }}
+          path: mazoku-cards-shard-${{ matrix.shard }}.zip
+          retention-days: 7
+          if-no-files-found: ignore
