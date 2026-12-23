@@ -135,6 +135,15 @@ def parse_args(argv=None):
     )
     p.add_argument("--timeout", type=float, default=30.0)
     p.add_argument("--retries", type=int, default=4, help="Retries per request on 429/5xx/network errors")
+    p.add_argument(
+        "--http-backend",
+        choices=["auto", "urllib", "curl-cffi"],
+        default="auto",
+        help="auto: use curl_cffi (Chrome TLS/HTTP-2 fingerprint) if installed, "
+        "else stdlib urllib. Cloudflare often 403s datacenter IPs presenting "
+        "the urllib/OpenSSL fingerprint; curl_cffi (pip install curl_cffi) "
+        "frequently passes. Force one with urllib / curl-cffi.",
+    )
     p.add_argument("--overwrite", action="store_true", help="Re-download files that already exist")
     p.add_argument("--dry-run", action="store_true", help="List what would be downloaded; fetch no images")
     p.add_argument("--site-base", default=DEFAULT_SITE, help="Site base URL (testing override)")
@@ -171,23 +180,76 @@ class HttpError(Exception):
         super().__init__(f"{status or 'network error'} fetching {url} {message}".rstrip())
 
 
+# Set by main() from --http-backend; fetch() reads it so every call site
+# (sitemap, detail pages, images) uses the same transport.
+_BACKEND = "auto"
+_thread_local = threading.local()
+
+
+def _curl_cffi_session():
+    """One thread-local curl_cffi session, impersonating Chrome.
+
+    Chrome's TLS/HTTP-2 fingerprint matters: Cloudflare's bot checks often
+    403 datacenter IPs presenting the urllib/OpenSSL fingerprint, while
+    a Chrome-impersonated client passes.
+    """
+    session = getattr(_thread_local, "curl_cffi_session", None)
+    if session is None:
+        from curl_cffi import requests as cffi_requests
+
+        session = cffi_requests.Session(impersonate="chrome")
+        _thread_local.curl_cffi_session = session
+    return session
+
+
+def _fetch_once_urllib(url: str, timeout: float) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.read()
+    except urllib.error.HTTPError as exc:
+        raise HttpError(url, exc.code, exc.reason) from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise HttpError(url, None, str(exc)) from exc
+
+
+def _fetch_once_cffi(url: str, timeout: float) -> bytes:
+    try:
+        resp = _curl_cffi_session().get(url, timeout=timeout)
+    except Exception as exc:  # curl_cffi raises its own RequestsError tree
+        raise HttpError(url, None, f"{type(exc).__name__}: {exc}") from exc
+    if resp.status_code >= 400:
+        raise HttpError(url, resp.status_code, resp.reason)
+    return resp.content
+
+
+def _use_cffi() -> bool:
+    if _BACKEND == "curl-cffi":
+        return True
+    if _BACKEND == "urllib":
+        return False
+    try:
+        import curl_cffi  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
 def fetch(url: str, *, timeout: float, retries: int, limiter: RateLimiter) -> bytes:
     """GET a URL with retries on 429/5xx/network errors. Returns body bytes."""
+    use_cffi = _use_cffi()
+    if _BACKEND == "curl-cffi" and not use_cffi:
+        raise HttpError(url, None, "curl_cffi is not installed (pip install curl_cffi)")
+    one_shot = _fetch_once_cffi if use_cffi else _fetch_once_urllib
     last_exc: Exception | None = None
     for attempt in range(max(1, retries)):
         limiter.wait()
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return resp.read()
-        except urllib.error.HTTPError as exc:
-            last_exc = HttpError(url, exc.code, exc.reason)
-            if exc.code not in (429, 500, 502, 503, 504) or attempt + 1 == retries:
-                raise last_exc from exc
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            last_exc = HttpError(url, None, str(exc))
-            if attempt + 1 == retries:
-                raise last_exc from exc
+            return one_shot(url, timeout)
+        except HttpError as exc:
+            last_exc = exc
+            if exc.status not in (429, 500, 502, 503, 504) or attempt + 1 == retries:
+                raise
         time.sleep(min(2.0 ** attempt, 16.0))  # backoff: 1s, 2s, 4s, ...
     raise last_exc  # pragma: no cover - loop always returns or raises
 
@@ -371,16 +433,23 @@ def select_shard(targets: list, shard: int | None, total: int) -> list:
 
 
 def main(argv=None) -> int:
+    global _BACKEND
     args = parse_args(argv)
-    print("Collecting card IDs...", file=sys.stderr)
+    _BACKEND = args.http_backend
+    print(
+        f"Collecting card IDs... (http backend: "
+        f"{'curl_cffi (Chrome fingerprint)' if _use_cffi() else 'urllib'})",
+        file=sys.stderr,
+    )
     try:
         targets = collect_targets(args)
     except HttpError as exc:
         print(
             f"ERROR: could not reach shoob.gg ({exc}).\n"
-            "If this happens from a datacenter/sandbox IP, Cloudflare may be "
-            "dropping the connection. Try from a home connection, or run the "
-            "GitHub Actions workflow (.github/workflows/download-shoob-cards.yml).",
+            "Cloudflare often blocks datacenter/sandbox IPs. If you are on a "
+            "datacenter IP, try `pip install curl_cffi` (Chrome TLS fingerprint) "
+            "or run from a home connection. The GitHub Actions workflow "
+            "installs curl_cffi automatically.",
             file=sys.stderr,
         )
         return 2

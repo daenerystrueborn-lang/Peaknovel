@@ -79,6 +79,7 @@ class DownloaderTests(unittest.TestCase):
         return dc.parse_args([
             "--output-dir", str(tmp), "--workers", "2", "--delay", "0",
             "--timeout", "5", "--retries", "1",
+            "--http-backend", "urllib",
             "--site-base", self.base, "--api-base", self.base,
             "--sitemap-url", f"{self.base}/sitemap/cards.1.xml",
             *extra,
@@ -116,6 +117,22 @@ class DownloaderTests(unittest.TestCase):
         self.assertEqual([len(s) for s in shards], [3, 3, 2, 2])
         self.assertEqual(sorted(t for s in shards for t in s), targets)
         self.assertEqual(dc.select_shard(targets, None, 1), targets)
+
+    @unittest.skipIf(
+        __import__("importlib.util", fromlist=["find_spec"]).find_spec("curl_cffi") is None,
+        "curl_cffi not installed",
+    )
+    def test_fetch_with_curl_cffi_backend(self):
+        old = dc._BACKEND
+        dc._BACKEND = "curl-cffi"
+        try:
+            data = dc.fetch(
+                f"{self.base}/cdn/anything.png",
+                timeout=5, retries=1, limiter=dc.RateLimiter(0),
+            )
+        finally:
+            dc._BACKEND = old
+        self.assertEqual(data, PNG)
 
     def test_sniff_rejects_html(self):
         self.assertIsNone(dc.sniff_extension(HTML_ERROR))
