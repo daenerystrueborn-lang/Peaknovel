@@ -1,0 +1,36 @@
+# Diagnostic v3: same headful/Xvfb/stealth approach as probe-browser,
+# but with a 120s challenge budget, human-like mouse movement, and
+# re-clicks only when the checkbox reappears. Manual only.
+name: Probe Shoob browser v3
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe-browser3:
+    name: Probe browser v3
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          pip install --quiet curl_cffi playwright playwright-stealth
+          python3 -m playwright install --with-deps chromium
+          sudo apt-get update -qq && sudo apt-get install -y -qq xvfb
+
+      - name: Run browser probe v3
+        run: xvfb-run -a python3 shoob-downloader/probe_browser3.py
+
+      - name: Upload screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: probe3-screenshots
+          path: /tmp/probe3_*.png
+          retention-days: 7
+          if-no-files-found: ignore
