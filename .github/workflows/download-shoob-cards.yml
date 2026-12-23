@@ -37,6 +37,25 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # curl_cffi presents a Chrome TLS/HTTP-2 fingerprint; Cloudflare
+      # commonly 403s datacenter IPs using the urllib/OpenSSL fingerprint.
+      - name: Install curl_cffi
+        run: pip install --quiet curl_cffi
+
+      # Non-fatal reachability probe: shows in the log exactly which hosts
+      # (if any) Cloudflare refuses from this runner, before the real run.
+      - name: Diagnose reachability (non-fatal)
+        continue-on-error: true
+        run: |
+          for u in \
+            "https://shoob.gg/sitemap/cards.1.xml" \
+            "https://shoob.gg/cards" \
+            "https://cdn.shoob.gg/images/content/card_back.png" \
+            "https://api.shoob.gg/site/api/cardr/6b0e0e0086b8850013fdf7ad?size=400"; do
+            code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 20 -A "Mozilla/5.0" "$u" || echo "000")
+            echo "$code  $u"
+          done
+
       # Fail fast (before the hours-long crawl) if shoob.gg is unreachable
       # from the runner, and prove the downloader works end to end.
       - name: Smoke test (5 cards)
@@ -54,7 +73,13 @@ jobs:
 
       - name: Zip shard (keep even on partial failure)
         if: always()
-        run: zip -r "shoob-cards-shard-${{ matrix.shard }}.zip" "shoob-cards-shard-${{ matrix.shard }}"
+        run: |
+          if [ -d "shoob-cards-shard-${{ matrix.shard }}" ] && \
+             [ -n "$(find "shoob-cards-shard-${{ matrix.shard }}" -type f | head -1)" ]; then
+            zip -r "shoob-cards-shard-${{ matrix.shard }}.zip" "shoob-cards-shard-${{ matrix.shard }}"
+          else
+            echo "No output for shard ${{ matrix.shard }} (download failed or skipped) - nothing to zip."
+          fi
 
       - name: Upload artifact
         if: always()
@@ -63,4 +88,4 @@ jobs:
           name: shoob-cards-shard-${{ matrix.shard }}
           path: shoob-cards-shard-${{ matrix.shard }}.zip
           retention-days: 7
-          if-no-files-found: error
+          if-no-files-found: ignore

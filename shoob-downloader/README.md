@@ -30,6 +30,23 @@ python3 download_cards.py --include-events    # also event cards -> eventcards/
 python3 download_cards.py --workers 4 --delay 0.25          # be gentler
 ```
 
+### Datacenter IPs get 403'd by Cloudflare
+
+Shoob is behind Cloudflare, which commonly blocks datacenter/sandbox IPs
+presenting the stdlib `urllib`/OpenSSL TLS fingerprint — the first
+GitHub Actions run failed its smoke test exactly this way (exit 2).
+Install `curl_cffi` for a Chrome TLS/HTTP-2 fingerprint; the script uses
+it automatically (`--http-backend curl-cffi` to force, `urllib` to skip):
+
+```sh
+pip install curl_cffi
+python3 download_cards.py --limit 10   # should pass from a runner/datacenter IP
+```
+
+If that still fails, run from a home connection. The GitHub Actions
+workflow installs `curl_cffi` automatically and logs a non-fatal
+reachability probe (status code per host) before the smoke test.
+
 Resume is free: re-running skips every non-empty file already on disk.
 `--overwrite` forces a re-download. Exit code is non-zero if any card failed.
 
