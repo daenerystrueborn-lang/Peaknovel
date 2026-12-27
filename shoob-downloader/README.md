@@ -13,7 +13,7 @@ Python 3.11+, **standard library only** — nothing to `pip install`.
 | Card detail | Public by ID: `/cards/info/<24-hex id>` (e.g. `…/6b0e0e0086b8850013fdf7ad`) |
 | Original image | Detail pages link the full-resolution file directly: `cdn.shoob.gg/images/cards/<shard>/<sha256>.png` |
 | List thumbnail | `api.shoob.gg/site/api/cardr/<id>?size=400` — a resized proxy. The `size` semantics beyond 400 are unverified (the sandbox blocks direct fetches), so CDN originals are the default. |
-| **Enumeration** | `https://shoob.gg/sitemap/cards.1.xml` lists **every** card URL, oldest (`5d1e825b…`, 2019) to newest (`6b0e0e00…`, Dec 2026). This bypasses the listing wall without a login. |
+| **Enumeration** | `https://shoob.gg/sitemap.xml` is an **index** listing `cards.1.xml` … `cards.4.xml`. All four are read and merged (oldest `5d1e825b…`, 2019 → newest `6b0e0e00…`, Dec 2026). This bypasses the listing wall without a login. **Reading only `cards.1.xml` caps a run at ~9–10k of 36,183 cards** — that bug is fixed and regression-tested. |
 | Event cards | Separate: `sitemap/event_cards.1.xml` → `/card-events/<event>/<id>`, images under `cdn.shoob.gg/images/eventcards/<shard>/<timestamp>.png`. Off by default. |
 | IDs | Mongo ObjectIds. Recent batches step the counter by 3, but the machine/process bytes change between batches, so **do not enumerate by guessing IDs** — use the sitemap. (One predicted ID did open, which confirmed detail pages are public, but guessing is unreliable.) |
 | robots.txt | `Allow: /`, `Content-Signal: search=yes, ai-train=no, use=reference`. Personal use only, be polite — the images are user-uploaded. |
@@ -68,12 +68,17 @@ shoob-cards/
 
 ## How it works
 
-1. Fetch the sitemap, extract `/cards/info/<id>` URLs (de-duplicated).
-2. For each card, fetch its detail page and take the `cdn.shoob.gg/images/cards/…`
+1. Fetch `sitemap.xml` (the index), then **every** `cards.N.xml` part it
+   lists, and extract `/cards/info/<id>` URLs (de-duplicated).
+2. Read the `Total` from `/cards` and print a coverage line —
+   `coverage: 36183 of 36183 catalog cards` — warning loudly if the
+   enumeration came up short. `--ids-cache FILE` saves the ID list so
+   re-runs and shards skip re-reading all the parts.
+3. For each card, fetch its detail page and take the `cdn.shoob.gg/images/cards/…`
    link (fallback: the `cardr` proxy, and vice versa with `--image-source cardr`).
-3. Verify the bytes are really an image (PNG/JPEG/WebP/GIF magic) before
+4. Verify the bytes are really an image (PNG/JPEG/WebP/GIF magic) before
    writing — HTML error pages are never saved as `.png`.
-4. Parallel downloads with a global request-start rate limit, retries with
+5. Parallel downloads with a global request-start rate limit, retries with
    backoff on 429/5xx, and atomic file writes (`.tmp` + rename).
 
 ## Testing
@@ -86,7 +91,9 @@ mimics the sitemap, detail pages, CDN and `cardr` endpoints:
 python3 -m unittest -v tests.test_download_cards
 ```
 
-Covers: sitemap de-duplication, CDN download + resume, `cardr` mode,
+Covers: multi-part sitemap index coverage (regression for the
+`cards.1.xml`-only bug), de-duplication, the coverage warning, the ID
+cache, CDN download + resume, `cardr` mode,
 list-mode stopping at the login wall, dry-run, and image-magic validation.
 
 ## Before a full run

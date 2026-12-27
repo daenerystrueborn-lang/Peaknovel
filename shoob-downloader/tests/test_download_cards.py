@@ -34,12 +34,24 @@ class Fixture(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path, _, query = self.path.partition("?")
-        if path == "/sitemap/cards.1.xml":
+        # /sitemap.xml is an INDEX; cards.1.xml holds only part of the catalog.
+        if path == "/sitemap.xml":
             host = self.headers.get("Host", "127.0.0.1")
-            urls = "".join(
-                f"<url><loc>http://{host}/cards/info/{i}</loc></url>" for i in IDS
+            locs = "".join(
+                f"<sitemap><loc>http://{host}/sitemap/cards.{n}.xml</loc></sitemap>"
+                for n in (1, 2, 3)
             )
-            urls += f"<url><loc>http://{host}/cards/info/{IDS[0]}</loc></url>"  # duplicate
+            locs += f"<sitemap><loc>http://{host}/sitemap/users.1.xml</loc></sitemap>"
+            return self._send(f"<sitemapindex>{locs}</sitemapindex>".encode(), ctype="text/xml")
+        if path.startswith("/sitemap/cards."):
+            host = self.headers.get("Host", "127.0.0.1")
+            part = int(path.rsplit(".", 2)[-2])
+            ids = {"1": IDS[:2], "2": IDS[2:], "3": []}[str(part)]
+            urls = "".join(
+                f"<url><loc>http://{host}/cards/info/{i}</loc></url>" for i in ids
+            )
+            if part == 1:
+                urls += f"<url><loc>http://{host}/cards/info/{IDS[0]}</loc></url>"  # duplicate
             return self._send(f"<urlset>{urls}</urlset>".encode(), ctype="text/xml")
         if path.startswith("/cards/info/"):
             card_id = path.rsplit("/", 1)[-1]
@@ -59,7 +71,7 @@ class Fixture(BaseHTTPRequestHandler):
             page = int(dict(kv.split("=", 1) for kv in query.split("&") if "=" in kv).get("page", "1"))
             if page == 1:
                 links = "".join(f'<a href="/cards/info/{i}">{i}</a>' for i in IDS)
-                return self._send(f"<html>Total 36183{links}</html>".encode())
+                return self._send(f"<html>Total {len(IDS)}{links}</html>".encode())
             return self._send(b"<html>Log in to see more cards and search the full catalog.</html>")
         return self._send(HTML_ERROR, status=404)
 
@@ -79,7 +91,7 @@ class DownloaderTests(unittest.TestCase):
         return dc.parse_args([
             "--output-dir", str(tmp), "--workers", "2", "--delay", "0",
             "--timeout", "5", "--retries", "1",
-            "--http-backend", "urllib",
+            "--http-backend", "urllib", "--sitemap-index-url", f"{self.base}/sitemap.xml",
             "--site-base", self.base, "--api-base", self.base,
             "--sitemap-url", f"{self.base}/sitemap/cards.1.xml",
             *extra,
@@ -166,6 +178,75 @@ class DownloaderTests(unittest.TestCase):
                 self.assertEqual(dc.main([]), 0)
             files = sorted(p.name for p in (Path(tmp) / "cards").glob("*"))
             self.assertEqual(files, sorted(f"{i}.png" for i in IDS))
+
+    def test_sitemap_index_covers_every_part(self):
+        """Regression: reading only cards.1.xml loses ~3/4 of the catalog."""
+        seen: set[str] = set()
+        targets = dc.parse_sitemap_index(
+            self._index_xml(), include_events=False
+        )
+        self.assertEqual(
+            [u.rsplit("/", 1)[-1] for u in targets], ["cards.1.xml", "cards.2.xml", "cards.3.xml"]
+        )
+        self.assertNotIn("users.1.xml", " ".join(targets))
+        # event_cards.* only joins when events are requested; users.* never does
+        self.assertEqual(
+            [u.rsplit("/", 1)[-1] for u in dc.parse_sitemap_index(self._index_xml(), True)],
+            ["cards.1.xml", "cards.2.xml", "cards.3.xml", "event_cards.1.xml"],
+        )
+
+    def _index_xml(self):
+        return (
+            f"<sitemapindex>"
+            f"<sitemap><loc>{self.base}/sitemap/cards.3.xml</loc></sitemap>"
+            f"<sitemap><loc>{self.base}/sitemap/cards.1.xml</loc></sitemap>"
+            f"<sitemap><loc>{self.base}/sitemap/cards.2.xml</loc></sitemap>"
+            f"<sitemap><loc>{self.base}/sitemap/users.1.xml</loc></sitemap>"
+            f"<sitemap><loc>{self.base}/sitemap/event_cards.1.xml</loc></sitemap>"
+            f"</sitemapindex>"
+        )
+
+    def test_part_one_alone_is_incomplete(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.run_main(
+                self.make_args(
+                    tmp, "--no-sitemap-index", "--sitemap-url", f"{self.base}/sitemap/cards.1.xml"
+                )
+            ):
+                self.assertEqual(dc.main([]), 0)
+            self.assertEqual(len(list((Path(tmp) / "cards").glob("*"))), 2)  # of 3
+
+    def test_full_run_uses_all_parts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.run_main(self.make_args(tmp)):
+                self.assertEqual(dc.main([]), 0)
+            self.assertEqual(len(list((Path(tmp) / "cards").glob("*"))), 3)
+
+    def test_catalog_total_and_coverage_warning(self):
+        self.assertEqual(dc.parse_catalog_total("<html>Total 36,183 cards</html>"), 36183)
+        self.assertIsNone(dc.parse_catalog_total("<html>nothing</html>"))
+        args = self.make_args("/tmp")
+        import io
+        from contextlib import redirect_stderr
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            dc.report_coverage(args, [(f"{self.base}/cards/info/{IDS[0]}", IDS[0])])
+        out = buf.getvalue()
+        self.assertIn("coverage: 1 of 3", out)
+        self.assertIn("WARNING: 2 card(s) missing", out)
+
+    def test_ids_cache_is_written_and_reused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = str(Path(tmp) / "ids.txt")
+            with self.run_main(self.make_args(tmp, "--ids-cache", cache, "--limit", "1")):
+                self.assertEqual(dc.main([]), 0)
+            self.assertEqual(len(Path(cache).read_text().split()), 3)
+            with self.run_main(
+                self.make_args(tmp, "--ids-cache", cache, "--source", "ids-file",
+                               "--ids-file", cache)
+            ):
+                dc.main([])
+            self.assertEqual(len(list((Path(tmp) / "cards").glob("*"))), 3)
 
     def test_dry_run_fetches_no_images(self):
         with tempfile.TemporaryDirectory() as tmp:
