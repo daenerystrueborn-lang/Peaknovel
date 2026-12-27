@@ -11,7 +11,10 @@ Discovered layout (see README.md in this folder):
   ``https://cdn.shoob.gg/images/cards/<shard>/<sha256>.png``
 * The list page instead uses a resized proxy:
   ``https://api.shoob.gg/site/api/cardr/<id>?size=400``
-* ``https://shoob.gg/sitemap/cards.1.xml`` lists every card URL, oldest
+* ``https://shoob.gg/sitemap.xml`` is an INDEX listing ``cards.1.xml`` ..
+  ``cards.4.xml`` (4 parts at the time of writing). Reading only part 1 caps
+  a run at ~9-10k of the 36,183 cards, so the index is always read first.
+* ``https://shoob.gg/sitemap/cards.1.xml`` lists card URLs, oldest
   first -- that is the enumeration source used by default. Event cards
   live separately in ``sitemap/event_cards.1.xml`` (``/card-events/...``,
   images under ``/images/eventcards/...``).
@@ -47,6 +50,7 @@ from pathlib import Path
 
 DEFAULT_SITE = "https://shoob.gg"
 DEFAULT_API = "https://api.shoob.gg"
+DEFAULT_SITEMAP_INDEX = "https://shoob.gg/sitemap.xml"
 DEFAULT_SITEMAP = "https://shoob.gg/sitemap/cards.1.xml"
 DEFAULT_EVENTS_SITEMAP = "https://shoob.gg/sitemap/event_cards.1.xml"
 USER_AGENT = "Peaknovel-shoob-downloader/1.0 (+personal archive; stdlib urllib)"
@@ -58,6 +62,12 @@ DETAIL_ID_RE = re.compile(
     r"/(?:cards/info|card-events/[^/]+)/([0-9a-fA-F]{24})(?:[?#].*)?$"
 )
 LIST_ID_RE = re.compile(r"/cards/info/([0-9a-fA-F]{24})")
+# /sitemap.xml is an INDEX: cards.1.xml ... cards.N.xml (4 parts at the time
+# of writing) + event_cards.*. Reading only part 1 silently loses ~3/4 of the
+# catalog, so the index is always read first.
+SITEMAP_PART_RE = re.compile(r"/sitemap/(cards|event_cards)\.(\d+)\.xml$")
+# "/cards" reports the real catalog size, e.g. "Total 36183".
+TOTAL_RE = re.compile(r"Total[^0-9]{0,12}([\d,]+)", re.IGNORECASE)
 # The real card image on a detail page (never the shared card_back.png).
 CDN_IMAGE_RE = re.compile(
     r"https://cdn\.shoob\.gg/images/(?:cards|eventcards)/[^\s\"'<>]+"
@@ -83,6 +93,20 @@ def parse_args(argv=None):
         help="Where card IDs come from (default: sitemap)",
     )
     p.add_argument("--ids-file", help="One 24-hex card ID per line (ids-file source)")
+    p.add_argument(
+        "--ids-cache",
+        help="Reuse/save the enumerated card IDs here, so re-runs and shards skip re-reading every sitemap part",
+    )
+    p.add_argument(
+        "--sitemap-index-url",
+        default=DEFAULT_SITEMAP_INDEX,
+        help="Sitemap index listing every cards.N.xml part (default: %(default)s)",
+    )
+    p.add_argument(
+        "--no-sitemap-index",
+        action="store_true",
+        help="Read only --sitemap-url (incomplete unless you pass every part yourself)",
+    )
     p.add_argument(
         "--sitemap-url",
         default=DEFAULT_SITEMAP,
@@ -274,6 +298,62 @@ def parse_sitemap(xml_text: str, seen: set[str]) -> list[tuple[str, str]]:
     return out
 
 
+def parse_sitemap_index(xml_text: str, include_events: bool = False) -> list[str]:
+    """Card sitemap parts listed by /sitemap.xml, in (group, part) order."""
+    parts: list[tuple[str, int, str]] = []
+    for loc in LOC_RE.findall(xml_text):
+        m = SITEMAP_PART_RE.search(urllib.parse.urlsplit(loc).path)
+        if not m:
+            continue
+        group, number = m.group(1), int(m.group(2))
+        if group == "event_cards" and not include_events:
+            continue
+        parts.append((group, number, loc))
+    return [url for _, _, url in sorted(parts)]
+
+
+def parse_catalog_total(html_text: str) -> int | None:
+    """Read the catalog size shoob reports on /cards ("Total 36183")."""
+    m = TOTAL_RE.search(html_text)
+    if not m:
+        return None
+    try:
+        return int(m.group(1).replace(",", ""))
+    except ValueError:
+        return None
+
+
+def catalog_total(args) -> int | None:
+    """Best-effort: the catalog size, for the coverage report. Never fatal."""
+    try:
+        html = fetch_text(
+            f"{args.site_base.rstrip('/')}/cards",
+            timeout=args.timeout,
+            retries=args.retries,
+            limiter=RateLimiter(0),
+        )
+    except HttpError:
+        return None
+    return parse_catalog_total(html)
+
+
+def report_coverage(args, targets: list[tuple[str, str]]) -> None:
+    """Print how many of the catalog's cards were actually enumerated."""
+    total = catalog_total(args)
+    if not total:
+        print("  coverage: could not read the catalog total from /cards", file=sys.stderr)
+        return
+    regular = sum(1 for detail_url, _ in targets if not is_event_url(detail_url))
+    print(f"  coverage: {regular} of {total} catalog cards", file=sys.stderr)
+    if regular < total:
+        print(
+            f"  WARNING: {total - regular} card(s) missing from the enumeration. "
+            "Check that every cards.N.xml part was read (--sitemap-index-url) "
+            "or re-run with --no-sitemap-index --sitemap-url <each part>.",
+            file=sys.stderr,
+        )
+
+
 def parse_list_page(
     html_text: str, seen: set[str], site_base: str = DEFAULT_SITE
 ) -> tuple[list[tuple[str, str]], bool]:
@@ -333,16 +413,23 @@ def download_image(
     return data, ext
 
 
+def ids_from_file(path, site_base: str) -> list[tuple[str, str]]:
+    """Read one 24-hex ID per line into (detail_url, card_id) pairs."""
+    targets, seen = [], set()
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line and ID_RE.fullmatch(line) and line.lower() not in seen:
+            seen.add(line.lower())
+            targets.append(
+                (f"{site_base.rstrip('/')}/cards/info/{line.lower()}", line.lower())
+            )
+    return targets
+
+
 def collect_targets(args) -> list[tuple[str, str]]:
     """Gather (detail_url, card_id) pairs according to --source."""
     if args.source == "ids-file":
-        targets, seen = [], set()
-        for line in Path(args.ids_file).read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if line and ID_RE.fullmatch(line) and line.lower() not in seen:
-                seen.add(line.lower())
-                targets.append((f"{args.site_base.rstrip('/')}/cards/info/{line.lower()}", line.lower()))
-        return targets
+        return ids_from_file(args.ids_file, args.site_base)
 
     if args.source == "list":
         targets, seen, page = [], set(), 1
@@ -363,14 +450,50 @@ def collect_targets(args) -> list[tuple[str, str]]:
         return targets
 
     # sitemap (default): the only source that covers the full catalog
-    # anonymously -- /cards itself is walled after 3 pages.
+    # anonymously -- /cards itself is walled after 3 pages. The index
+    # (/sitemap.xml) must be read first: it lists cards.1..N.xml.
     seen: set[str] = set()
     targets: list[tuple[str, str]] = []
-    for sitemap in [args.sitemap_url] + ([args.events_sitemap_url] if args.include_events else []):
+
+    sitemaps: list[str] = []
+    if not args.no_sitemap_index:
+        try:
+            index_xml = fetch_text(
+                args.sitemap_index_url,
+                timeout=args.timeout,
+                retries=args.retries,
+                limiter=RateLimiter(0),
+            )
+            sitemaps = parse_sitemap_index(index_xml, args.include_events)
+            if sitemaps:
+                print(
+                    f"  sitemap index: {len(sitemaps)} part(s) -> "
+                    + ", ".join(url.rsplit('/', 1)[-1] for url in sitemaps),
+                    file=sys.stderr,
+                )
+        except HttpError as exc:
+            print(
+                f"  sitemap index unavailable ({exc}); using --sitemap-url only",
+                file=sys.stderr,
+            )
+    if not sitemaps:
+        sitemaps = [args.sitemap_url] + (
+            [args.events_sitemap_url] if args.include_events else []
+        )
+        if not args.no_sitemap_index:
+            print(
+                "  WARNING: no sitemap parts found in the index - reading a single "
+                "sitemap, which is likely incomplete.",
+                file=sys.stderr,
+            )
+
+    for sitemap in sitemaps:
         xml = fetch_text(sitemap, timeout=args.timeout, retries=args.retries, limiter=RateLimiter(0))
         found = parse_sitemap(xml, seen)
         targets.extend(found)
         print(f"  sitemap {sitemap}: +{len(found)} cards", file=sys.stderr)
+
+    report_coverage(args, targets)
     return targets
 
 
@@ -441,18 +564,29 @@ def main(argv=None) -> int:
         f"{'curl_cffi (Chrome fingerprint)' if _use_cffi() else 'urllib'})",
         file=sys.stderr,
     )
-    try:
-        targets = collect_targets(args)
-    except HttpError as exc:
-        print(
-            f"ERROR: could not reach shoob.gg ({exc}).\n"
+    cache = Path(args.ids_cache) if args.ids_cache else None
+    if cache and cache.exists() and cache.stat().st_size > 0 and not args.overwrite:
+        targets = ids_from_file(cache, args.site_base)
+        print(f"Using cached card IDs: {len(targets)} card(s) from {cache}", file=sys.stderr)
+    else:
+        try:
+            targets = collect_targets(args)
+        except HttpError as exc:
+            print(
+                f"ERROR: could not reach shoob.gg ({exc}).\n"
             "Cloudflare often blocks datacenter/sandbox IPs. If you are on a "
             "datacenter IP, try `pip install curl_cffi` (Chrome TLS fingerprint) "
             "or run from a home connection. The GitHub Actions workflow "
-            "installs curl_cffi automatically.",
-            file=sys.stderr,
-        )
-        return 2
+                "installs curl_cffi automatically.",
+                file=sys.stderr,
+            )
+            return 2
+        if cache:
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            cache.write_text(
+                "".join(f"{card_id}\n" for _, card_id in targets), encoding="utf-8"
+            )
+            print(f"Saved card IDs to {cache}", file=sys.stderr)
     if args.shard is not None:
         targets = select_shard(targets, args.shard, args.shards)
         print(f"Shard {args.shard}/{args.shards}: {len(targets)} card(s).", file=sys.stderr)
