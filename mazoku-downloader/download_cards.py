@@ -53,6 +53,7 @@ UUID_RE = re.compile(
 LOC_RE = re.compile(r"<loc>\s*(https?://[^<\s]+)\s*</loc>")
 DETAIL_ID_RE = re.compile(r"/card/([0-9a-f-]{36})(?:[?#].*)?$", re.IGNORECASE)
 LIST_ID_RE = re.compile(r"/card/([0-9a-f-]{36})", re.IGNORECASE)
+LIST_TOTAL_RE = re.compile(r"(\d+)\s*cards?\s+shown\s+of\s+([\d,]+)", re.IGNORECASE)
 
 
 def parse_args(argv=None):
@@ -65,17 +66,27 @@ def parse_args(argv=None):
     )
     p.add_argument(
         "--source",
-        choices=["sitemap", "list", "ids-file"],
-        default="sitemap",
-        help="Where card IDs come from (default: sitemap)",
+        choices=["both", "list", "sitemap", "ids-file"],
+        default="both",
+        help=(
+            "Where card IDs come from. both (default) = sitemap head start + full "
+            "paginated listing (the sitemap alone stops at 10,000 cards); "
+            "list = paginate /cards only; sitemap = sitemap only (INCOMPLETE)"
+        ),
     )
     p.add_argument("--ids-file", help="One UUID card ID per line (ids-file source)")
+    p.add_argument(
+        "--ids-cache",
+        help="Reuse/save the enumerated card IDs here, so re-runs and shards skip re-paging the listing",
+    )
     p.add_argument(
         "--sitemap-url",
         default=DEFAULT_SITEMAP,
         help="Sitemap URL (default: %(default)s)",
     )
-    p.add_argument("--max-pages", type=int, default=0, help="List source: stop after N pages (0 = until an empty page)")
+    p.add_argument("--max-pages", type=int, default=0, help="Listing: stop after N pages (0 = until the catalog is covered)")
+    p.add_argument("--list-workers", type=int, default=5, help="Parallel listing-page fetches (default: 5)")
+    p.add_argument("--list-sweeps", type=int, default=2, help="Re-page the listing if the card count comes up short (default: 2)")
     p.add_argument(
         "--width",
         type=int,
@@ -230,15 +241,20 @@ def parse_sitemap(xml_text: str, seen: set[str]) -> list[tuple[str, str]]:
     return out
 
 
-def parse_list_page(html_text: str, seen: set[str], site_base: str = DEFAULT_SITE) -> list[tuple[str, str]]:
-    """Parse one /cards page. Returns new (detail_url, card_id) pairs."""
-    out = []
-    for card_id in LIST_ID_RE.findall(html_text):
-        card_id = card_id.lower()
-        if card_id not in seen:
-            seen.add(card_id)
-            out.append((f"{site_base.rstrip('/')}/card/{card_id}", card_id))
-    return out
+def parse_list_page(html_text: str) -> list[str]:
+    """Card IDs on one /cards page, in page order (may repeat within a page)."""
+    return [card_id.lower() for card_id in LIST_ID_RE.findall(html_text)]
+
+
+def parse_catalog_total(html_text: str) -> int | None:
+    """Read the catalog size from "20 cards shown of 18324." on a /cards page."""
+    m = LIST_TOTAL_RE.search(html_text)
+    if not m:
+        return None
+    try:
+        return int(m.group(2).replace(",", ""))
+    except ValueError:
+        return None
 
 
 def image_url(cdn_base: str, card_id: str, width: int) -> str:
@@ -269,44 +285,127 @@ def select_shard(targets: list, shard: int | None, total: int) -> list:
     return [t for i, t in enumerate(targets) if i % total == shard]
 
 
+def ids_from_file(path, site_base: str) -> list[tuple[str, str]]:
+    """Read one UUID per line into (detail_url, card_id) pairs, de-duplicated."""
+    targets, seen = [], set()
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line and UUID_RE.fullmatch(line) and line.lower() not in seen:
+            seen.add(line.lower())
+            targets.append((f"{site_base.rstrip('/')}/card/{line.lower()}", line.lower()))
+    return targets
+
+
 def collect_targets(args) -> list[tuple[str, str]]:
-    """Gather (detail_url, card_id) pairs according to --source."""
+    """Gather (detail_url, card_id) pairs according to --source.
+
+    mazoku.cc's sitemap.xml stops at 10,000 cards, so the sitemap alone is
+    NOT the full catalog. The paginated /cards listing is complete, so
+    --source both (default) uses the sitemap as a head start and then pages
+    through the listing until the count the site reports is reached.
+    """
     if args.source == "ids-file":
-        targets, seen = [], set()
-        for line in Path(args.ids_file).read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if line and UUID_RE.fullmatch(line) and line.lower() not in seen:
-                seen.add(line.lower())
-                targets.append((f"{args.site_base.rstrip('/')}/card/{line.lower()}", line.lower()))
-        return targets
+        return ids_from_file(args.ids_file, args.site_base)
 
-    if args.source == "list":
-        targets, seen, page = [], set(), 1
-        while True:
-            url = (
-                f"{args.site_base.rstrip('/')}/cards"
-                if page == 1
-                else f"{args.site_base.rstrip('/')}/cards?page={page}"
-            )
-            new = parse_list_page(
-                fetch_text(url, timeout=args.timeout, retries=args.retries, limiter=RateLimiter(0)),
-                seen,
-                site_base=args.site_base,
-            )
-            targets.extend(new)
-            print(f"  list page {page}: +{len(new)} cards", file=sys.stderr)
-            if not new or (args.max_pages and page >= args.max_pages):
-                break
-            page += 1
-        return targets
+    seen: set[str] = set()
+    targets: list[tuple[str, str]] = []
 
-    # sitemap (default): one request covers the whole catalog.
-    xml = fetch_text(
-        args.sitemap_url, timeout=args.timeout, retries=args.retries, limiter=RateLimiter(0)
-    )
-    found = parse_sitemap(xml, set())
-    print(f"  sitemap {args.sitemap_url}: +{len(found)} cards", file=sys.stderr)
-    return found
+    if args.source in ("sitemap", "both"):
+        xml = fetch_text(
+            args.sitemap_url, timeout=args.timeout, retries=args.retries, limiter=RateLimiter(0)
+        )
+        found = parse_sitemap(xml, seen)
+        targets.extend(found)
+        print(
+            f"  sitemap: +{len(found)} cards"
+            + (
+                "  (NOTE: the sitemap is capped at 10,000 - the listing below adds the rest)"
+                if args.source == "both" and len(found) >= 9000
+                else ""
+            ),
+            file=sys.stderr,
+        )
+
+    if args.source in ("list", "both"):
+        targets.extend(collect_from_list(args, seen))
+
+    return targets
+
+
+def _list_page_url(args, page: int) -> str:
+    base = f"{args.site_base.rstrip('/')}/cards"
+    return base if page == 1 else f"{base}?page={page}"
+
+
+def collect_from_list(args, seen: set[str]) -> list[tuple[str, str]]:
+    """Page through /cards until every card the site reports has been seen."""
+    added: list[str] = []
+    for sweep in range(1, max(1, args.list_sweeps) + 1):
+        first_html = fetch_text(
+            _list_page_url(args, 1),
+            timeout=args.timeout,
+            retries=args.retries,
+            limiter=RateLimiter(0),
+        )
+        total = parse_catalog_total(first_html)
+        per_page = max(1, len(set(parse_list_page(first_html))) or 20)
+        if args.max_pages:
+            last = args.max_pages
+        elif total:
+            last = -(-total // per_page)  # ceil
+            if total % per_page == 0:
+                last += 1  # catalogue may have grown mid-run; probe one more page
+        else:
+            last = 1
+        if last < 1:
+            last = 1
+
+        # Fetch pages 1..last in parallel, but consume them in page order so
+        # the output ordering stays deterministic.
+        html_by_page: dict[int, list[str]] = {1: parse_list_page(first_html)}
+        limiter = RateLimiter(args.delay)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.list_workers)) as pool:
+            futures = {
+                pool.submit(
+                    fetch_text,
+                    _list_page_url(args, page),
+                    timeout=args.timeout,
+                    retries=args.retries,
+                    limiter=limiter,
+                ): page
+                for page in range(2, last + 1)
+            }
+            for done, future in enumerate(concurrent.futures.as_completed(futures), 2):
+                page = futures[future]
+                try:
+                    html_by_page[page] = parse_list_page(future.result())
+                except HttpError as exc:
+                    print(f"  list page {page}: FAILED ({exc})", file=sys.stderr)
+                    html_by_page[page] = []
+                if done % 100 == 0:
+                    print(f"  listing pages fetched: {done}/{last}", file=sys.stderr)
+
+        before = len(seen)
+        for page in range(1, last + 1):
+            for card_id in html_by_page.get(page, []):
+                if card_id not in seen:
+                    seen.add(card_id)
+                    added.append(card_id)
+        new_here = len(seen) - before
+        found = len(seen)
+        print(
+            f"  listing ({last} pages, sweep {sweep}): +{new_here} new cards"
+            + (f" of {total} the site reports" if total else ""),
+            file=sys.stderr,
+        )
+        if not total or found >= total:
+            break
+        print(
+            f"  WARNING: only {found} of {total} cards found - sweeping again.",
+            file=sys.stderr,
+        )
+
+    return [(f"{args.site_base.rstrip('/')}/card/{card_id}", card_id) for card_id in added]
 
 
 def download_one(detail_url: str, card_id: str, args, limiter: RateLimiter) -> dict:
@@ -349,16 +448,27 @@ def main(argv=None) -> int:
         f"{'curl_cffi (Chrome fingerprint)' if _use_cffi() else 'urllib'})",
         file=sys.stderr,
     )
-    try:
-        targets = collect_targets(args)
-    except HttpError as exc:
-        print(
-            f"ERROR: could not reach mazoku.cc ({exc}).\n"
-            "Cloudflare often blocks datacenter/sandbox IPs. Try "
-            "`pip install curl_cffi`, or run from a home connection.",
-            file=sys.stderr,
-        )
-        return 2
+    cache = Path(args.ids_cache) if args.ids_cache else None
+    if cache and cache.exists() and cache.stat().st_size > 0 and not args.overwrite:
+        targets = ids_from_file(cache, args.site_base)
+        print(f"Using cached card IDs: {len(targets)} card(s) from {cache}", file=sys.stderr)
+    else:
+        try:
+            targets = collect_targets(args)
+        except HttpError as exc:
+            print(
+                f"ERROR: could not reach mazoku.cc ({exc}).\n"
+                "Cloudflare often blocks datacenter/sandbox IPs. Try "
+                "`pip install curl_cffi`, or run from a home connection.",
+                file=sys.stderr,
+            )
+            return 2
+        if cache:
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            cache.write_text(
+                "".join(f"{card_id}\n" for _, card_id in targets), encoding="utf-8"
+            )
+            print(f"Saved card IDs to {cache}", file=sys.stderr)
     if args.shard is not None:
         targets = select_shard(targets, args.shard, args.shards)
         print(f"Shard {args.shard}/{args.shards}: {len(targets)} card(s).", file=sys.stderr)
@@ -367,6 +477,12 @@ def main(argv=None) -> int:
     print(f"Found {len(targets)} card(s).", file=sys.stderr)
 
     if args.dry_run:
+        if args.source == "sitemap":
+            print(
+                "WARNING: the sitemap stops at 10,000 cards - use --source both "
+                "or --source list to get the whole catalog.",
+                file=sys.stderr,
+            )
         for detail_url, card_id in targets[:10]:
             print(f"  {card_id}  {detail_url}  ->  {image_url(args.cdn_base, card_id, args.width)}")
         if len(targets) > 10:

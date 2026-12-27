@@ -23,6 +23,10 @@ IDS = [
     "20c9b574-930d-48a2-887f-351f9274fe94",
     "f72832b5-e04c-4de2-902b-1b347ae28cb5",
 ]
+# Real site: sitemap.xml stops at 10,000 cards while the listing goes on.
+# Fixture: sitemap lists only the first two cards, listing has all three.
+SITEMAP_IDS = IDS[:2]
+PAGE_SIZE = 2  # so the listing needs two pages: [2 cards] + [1 card]
 
 
 class Fixture(BaseHTTPRequestHandler):
@@ -40,15 +44,17 @@ class Fixture(BaseHTTPRequestHandler):
         path, _, query = self.path.partition("?")
         if path == "/sitemap.xml":
             host = self.headers.get("Host", "127.0.0.1")
-            urls = "".join(f"<url><loc>http://{host}/card/{i}</loc></url>" for i in IDS)
+            urls = "".join(f"<url><loc>http://{host}/card/{i}</loc></url>" for i in SITEMAP_IDS)
             urls += f"<url><loc>http://{host}/card/{IDS[0]}</loc></url>"  # duplicate
             return self._send(f"<urlset>{urls}</urlset>".encode(), ctype="text/xml")
         if path == "/cards":
-            page = int(dict(kv.split("=", 1) for kv in query.split("&") if "=" in kv).get("page", "1"))
-            if page == 1:
-                links = "".join(f'<a href="/card/{i}">Open</a>' for i in IDS)
-                return self._send(f"<html>20 cards shown of 18121{links}</html>".encode())
-            return self._send(b"<html>0 cards shown</html>")
+            params = dict(kv.split("=", 1) for kv in query.split("&") if "=" in kv)
+            page = int(params.get("page", "1"))
+            chunk = IDS[(page - 1) * PAGE_SIZE: page * PAGE_SIZE]
+            links = "".join(f'<a href="/card/{i}">Open</a>' for i in chunk)
+            return self._send(
+                f'<html><p>{len(chunk)} cards shown of {len(IDS)}.</p>{links}</html>'.encode()
+            )
         if path.startswith("/cards/"):
             card_id = path.split("/")[-1].split(".")[0]  # strip ".avif"
             if card_id == IDS[2]:  # one broken image -> must be reported failed
@@ -133,10 +139,50 @@ class DownloaderTests(unittest.TestCase):
                 {r["status"] for r in manifest}, {"downloaded", "skipped_existing", "failed"}
             )
 
-    def test_list_mode_stops_on_empty_page(self):
+    def test_catalog_total_is_parsed_from_listing(self):
+        self.assertEqual(dc.parse_catalog_total("<p>20 cards shown of 18,324.</p>"), 18324)
+        self.assertEqual(dc.parse_catalog_total("<p>1 card shown of 1.</p>"), 1)
+        self.assertIsNone(dc.parse_catalog_total("<p>no numbers here</p>"))
+
+    def test_sitemap_alone_misses_cards(self):
+        """Regression: mazoku's sitemap caps at 10,000 cards - it is not the catalog."""
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.run_main(self.make_args(tmp, "--source", "sitemap")):
+                self.assertEqual(dc.main([]), 0)  # the two sitemap cards both download
+            self.assertEqual(len(list((Path(tmp) / "cards").glob("*"))), 2)
+
+    def test_source_both_covers_the_whole_catalog(self):
+        """Default source must union sitemap + paginated listing (3 fixture cards)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.run_main(self.make_args(tmp)):
+                self.assertEqual(dc.main([]), 1)  # third card is a 403
+            files = sorted(p.stem for p in (Path(tmp) / "cards").glob("*"))
+            self.assertEqual(files, sorted(IDS[:2]))
+            statuses = [
+                json.loads(line)["status"]
+                for line in (Path(tmp) / "manifest.jsonl").read_text().splitlines()
+            ]
+            self.assertEqual(statuses.count("failed"), 1)  # IDS[2] was attempted
+            self.assertEqual(statuses.count("downloaded"), 2)
+
+    def test_list_source_pages_to_the_reported_total(self):
         with tempfile.TemporaryDirectory() as tmp:
             with self.run_main(self.make_args(tmp, "--source", "list")):
                 self.assertEqual(dc.main([]), 1)
+            files = sorted(p.stem for p in (Path(tmp) / "cards").glob("*"))
+            self.assertEqual(files, sorted(IDS[:2]))
+
+    def test_ids_cache_is_written_and_reused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = str(Path(tmp) / "ids.txt")
+            with self.run_main(self.make_args(tmp, "--ids-cache", cache, "--limit", "1")):
+                self.assertEqual(dc.main([]), 0)  # only 1 file downloaded
+            self.assertEqual(len(Path(cache).read_text().split()), 3)  # all IDs cached
+            # A later run reuses the cache instead of re-paging the listing.
+            with self.run_main(
+                self.make_args(tmp, "--ids-cache", cache, "--source", "sitemap")
+            ):
+                self.assertEqual(dc.main([]), 1)  # IDS[2] attempted (and fails)
             self.assertEqual(len(list((Path(tmp) / "cards").glob("*"))), 2)
 
     def test_dry_run_fetches_no_images(self):
